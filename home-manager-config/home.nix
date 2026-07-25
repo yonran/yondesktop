@@ -126,6 +126,7 @@ in {
     pkgs.clang
     # for getting the sha256 of fetchFromGitHub
     pkgs.nix-prefetch-github
+    pkgs.llama-cpp
   ] ++ lib.optionals (!isWork) [
     # `openmessage` CLI (pair / read / thread / send) alongside the LaunchAgent.
     openmessage
