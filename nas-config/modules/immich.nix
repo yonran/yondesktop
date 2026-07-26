@@ -202,7 +202,59 @@ in
       #!${pkgs.python3}/bin/python3
       ${builtins.readFile ../scripts/immich-merge-accounts.py}
     '')
+    # immich-detect-moves: reconcile in-place file moves/renames inside an
+    # external library. External asset identity is the PATH (Immich stores a
+    # synthetic checksum and never content-hashes external files), so the nightly
+    # scan orphans the old path and re-imports the new one as a bare asset,
+    # losing albums/faces/favorites. This maintains its OWN sha256 index, matches
+    # a now-missing path to a freshly-appeared one, and repaths the existing
+    # asset row (deleting any scan-created duplicate first), preserving curation.
+    # Dry-run by default; on --execute it snapshots + pg_dumps before writing and
+    # advances the index. Baseline established 2026-07-26 (index at
+    # /firstpool/family/immich/detect-moves-index.sqlite).
+    # Usage: sudo immich-detect-moves --library-id <uuid> [--execute]
+    (pkgs.writeScriptBin "immich-detect-moves" ''
+      #!${pkgs.python3}/bin/python3
+      ${builtins.readFile ../scripts/immich-detect-moves.py}
+    '')
   ];
+
+  # Nightly, shortly BEFORE the external-library scan (Immich default
+  # library.scan cron = EVERY_DAY_AT_MIDNIGHT). Running first means we usually
+  # win the race and hit the clean "no duplicate yet" repath path; even if a scan
+  # already made a duplicate, --execute still repairs it as long as it runs
+  # within the trash-retention window (default 30 days) before the offlined
+  # original is permanently purged.
+  #
+  # STARTS IN DRY-RUN: this logs detected moves to the journal but makes NO DB
+  # changes and does NOT advance the index (so it re-logs accumulated moves each
+  # night until armed). Watch `journalctl -u immich-detect-moves` for a while,
+  # then arm it by appending "--execute" to ExecStart below. NOTE while in
+  # dry-run: real rearrangements are NOT repaired, so a move left unfixed for
+  # >30 days still loses its curation to the scan+purge.
+  systemd.services.immich-detect-moves = {
+    description = "Reconcile in-place moves in the Immich external library";
+    after = [ "firstpool-family.mount" "podman-immich-database.service" ];
+    requires = [ "firstpool-family.mount" ];
+    unitConfig.RequiresMountsFor = "/firstpool/family";
+    serviceConfig = {
+      Type = "oneshot";
+      # Add "--execute" to the end of this line to arm (apply repaths + advance
+      # the index). The external "Google Photos" library id is pinned here.
+      ExecStart =
+        "immich-detect-moves --library-id 99c590c3-7cce-439a-92a8-8eda92a53dc4";
+      # immich-detect-moves is on PATH via systemPackages above.
+      Environment = "PATH=/run/current-system/sw/bin";
+    };
+  };
+  systemd.timers.immich-detect-moves = {
+    description = "Nightly pre-scan reconcile of Immich external-library moves";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "*-*-* 23:30:00";
+      Persistent = true;
+    };
+  };
 
   # Convenience stack target (start/stop all together)
   systemd.targets."immich-stack" = {
