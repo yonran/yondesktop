@@ -212,7 +212,7 @@ in
     # Dry-run by default; on --execute it snapshots + pg_dumps before writing and
     # advances the index. Baseline established 2026-07-26 (index at
     # /firstpool/family/immich/detect-moves-index.sqlite).
-    # Usage: sudo immich-detect-moves --library-id <uuid> [--execute]
+    # Usage: sudo immich-detect-moves --library-id <uuid> [--execute --stop-server]
     (pkgs.writeScriptBin "immich-detect-moves" ''
       #!${pkgs.python3}/bin/python3
       ${builtins.readFile ../scripts/immich-detect-moves.py}
@@ -229,9 +229,13 @@ in
   # STARTS IN DRY-RUN: this logs detected moves to the journal but makes NO DB
   # changes and does NOT advance the index (so it re-logs accumulated moves each
   # night until armed). Watch `journalctl -u immich-detect-moves` for a while,
-  # then arm it by appending "--execute" to ExecStart below. NOTE while in
-  # dry-run: real rearrangements are NOT repaired, so a move left unfixed for
-  # >30 days still loses its curation to the scan+purge.
+  # then arm it by appending "--execute --stop-server" to ExecStart below.
+  # Execute mode hashes while Immich is online, stops the server only for the
+  # final recheck + guarded transaction, then restarts it. A destination
+  # duplicate with explicit user curation is refused and logged again later;
+  # generated ML faces and the auto-managed Family/Lakewood memberships do not
+  # count as curation. While in dry-run, real rearrangements are NOT repaired,
+  # so a move left unfixed for >30 days still loses its curation to scan+purge.
   systemd.services.immich-detect-moves = {
     description = "Reconcile in-place moves in the Immich external library";
     after = [ "firstpool-family.mount" "podman-immich-database.service" ];
@@ -239,8 +243,9 @@ in
     unitConfig.RequiresMountsFor = "/firstpool/family";
     serviceConfig = {
       Type = "oneshot";
-      # Add "--execute" to the end of this line to arm (apply repaths + advance
-      # the index). The external "Google Photos" library id is pinned here.
+      # Add "--execute --stop-server" to the end of this line to arm (apply
+      # guarded repaths + advance resolved index entries). The external
+      # "Google Photos" library id is pinned here.
       ExecStart =
         "immich-detect-moves --library-id 99c590c3-7cce-439a-92a8-8eda92a53dc4";
       # immich-detect-moves is on PATH via systemPackages above.

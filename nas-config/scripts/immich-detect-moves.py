@@ -7,7 +7,8 @@ letting the nightly scan orphan the old asset and re-import a bare new one.
 WHY THIS EXISTS
   External-library asset identity in Immich is the *path*, not the content:
   the scan stores a SYNTHETIC checksum, sha1("path:"+originalPath)
-  (checksumAlgorithm=sha1Path), and never content-hashes external files. So when
+  (ChecksumAlgorithm.sha1Path, stored as `sha1-path`), and never content-hashes
+  external files. So when
   you rearrange files in Finder, the next scan marks the old path
   isOffline+deletedAt (trashed) and imports the new path as a brand-new asset —
   losing all curation on the original. Immich has no way to know they are the
@@ -30,11 +31,11 @@ WHEN IT RUNS
   original row (with its curation) is gone; only the bare new asset remains.
 
 WHAT IT TOUCHES
-  - Reads the filesystem (hashes only new/changed files, by size+mtime).
+  - Reads the filesystem (hashes only new/changed files, by size+mtime+ctime).
   - Reads + writes Postgres directly via `podman exec immich-database psql`
     (no API key needed): repaths the source asset and, when the scan already
     created a duplicate at the destination, deletes that duplicate first.
-  - Optionally relocates a left-behind .xmp sidecar next to the moved file.
+  - With --move-sidecars, relocates a left-behind .xmp sidecar next to the moved file.
   - Does NOT move, rename, or delete any of your photo/video originals — you
     already did the move in Finder; this only reconciles Immich to it.
 
@@ -43,7 +44,13 @@ SAFETY
   and a gzipped pg_dump, wraps the delete+repath in ONE transaction with
   row-count guards (rolls back on mismatch), and writes an undo log. The
   content-hash index is only advanced on --execute, so a dry-run preview does
-  not consume the detected moves.
+  not consume detected moves. Refused/ambiguous moves are retained and logged
+  again on later runs. Execute mode should use --stop-server; after stopping it
+  rechecks every row and refuses to delete a destination duplicate with explicit
+  user curation: favorite/locked/archive state, edits, non-automatic albums or
+  covers, tags, shared links, manual faces, locked metadata, or a stack without
+  Immich's auto-stack marker. Generated ML faces and the auto-managed
+  Family/Lakewood album state do not count.
 
 Written/verified against Immich v3.0.3 (asset.originalPath/checksum/
 checksumAlgorithm/isOffline/deletedAt/libraryId, unique(ownerId,libraryId,
@@ -52,15 +59,20 @@ against an untested server version unless --skip-version-check.
 """
 
 import argparse
+import csv
 import datetime
+import fnmatch
 import hashlib
+import io
 import json
 import os
+import posixpath
 import shutil
 import sqlite3
 import subprocess
 import sys
 import urllib.request
+import uuid
 
 TESTED_VERSIONS = {(3, 0)}  # (major, minor)
 PSQL = ["podman", "exec", "-i", "immich-database", "psql", "-U", "postgres",
@@ -74,18 +86,54 @@ DEFAULT_MOUNTS = [
 ZFS_DATASET = "firstpool/family"
 DEFAULT_INDEX = "/firstpool/family/immich/detect-moves-index.sqlite"
 VERSION_URL = "http://localhost:2283/api/server/version"
+SERVER_UNIT = "podman-immich-server.service"
 SIDECAR_SUFFIX = ".xmp"
+# Inserted automatically by immich-triggers/yon_auto_add_to_family.sql. These
+# memberships are generated state, not evidence that a user curated a newly
+# scanned duplicate.
+AUTO_ALBUM_IDS = {
+    "c3e845fd-8bbd-4c9d-968f-c6535e73e477",  # Family
+    "6ee340e1-7830-425f-9a29-7140aa8f737c",  # Lakewood Bumblebees (WhatsApp)
+}
+AUTO_ARCHIVE_ALBUM_IDS = {"6ee340e1-7830-425f-9a29-7140aa8f737c"}
+
+
+class PsqlError(RuntimeError):
+    pass
 
 
 def psql(sql: str, input_data: str | None = None) -> str:
     data = (sql if input_data is None else sql + "\n" + input_data)
     r = subprocess.run(PSQL, input=data.encode(), capture_output=True)
     if r.returncode != 0:
-        sys.exit(f"psql failed:\n{r.stderr.decode()}")
+        raise PsqlError(f"psql failed:\n{r.stderr.decode()}")
     return r.stdout.decode()
 
 
+def copy_csv(rows) -> str:
+    out = io.StringIO(newline="")
+    csv.writer(out, lineterminator="\n").writerows(rows)
+    return out.getvalue()
+
+
+def parse_mounts(values):
+    mounts = []
+    for value in values or []:
+        if "=" not in value:
+            sys.exit(f"invalid --mount {value!r}; expected HOST=CONTAINER")
+        host, container = value.split("=", 1)
+        if not os.path.isabs(host) or not posixpath.isabs(container):
+            sys.exit(f"invalid --mount {value!r}; both paths must be absolute")
+        mounts.append((os.path.normpath(host), posixpath.normpath(container)))
+    return mounts or DEFAULT_MOUNTS
+
+
+def is_within(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
 def _map(prefixes, src_i, dst_i, path):
+    path = os.path.normpath(path) if src_i == 0 else posixpath.normpath(path)
     for pair in sorted(prefixes, key=lambda p: len(p[src_i]), reverse=True):
         s, d = pair[src_i], pair[dst_i]
         if path == s or path.startswith(s + "/"):
@@ -98,15 +146,25 @@ def to_container(host_path, mounts):
     if c is None:
         sys.exit(f"{host_path}: not under any known host mount "
                  f"({', '.join(h for h, _ in mounts)})")
-    return c
+    return posixpath.normpath(c)
 
 
 def to_host(container_path, mounts):
-    h = _map(mounts, 1, 0, container_path)
-    if h is None:
+    matched = None
+    for host, container in sorted(mounts, key=lambda pair: len(pair[1]), reverse=True):
+        if is_within(container_path, container):
+            matched = (host, container)
+            break
+    if matched is None:
         sys.exit(f"{container_path}: not under any known container mount "
                  f"({', '.join(c for _, c in mounts)})")
-    return h
+    host, container = matched
+    h = host + container_path[len(container):]
+    real_h = os.path.realpath(h)
+    real_root = os.path.realpath(host)
+    if not is_within(real_h, real_root):
+        sys.exit(f"mapped path escapes host mount: {container_path} -> {h}")
+    return os.path.normpath(h)
 
 
 def sha256_of(path: str) -> str:
@@ -115,6 +173,21 @@ def sha256_of(path: str) -> str:
         while chunk := f.read(1 << 20):
             h.update(chunk)
     return h.hexdigest()
+
+
+def stable_sha256(path: str):
+    """Return (hash,size,mtime_ns,ctime_ns), rejecting files changed mid-read."""
+    for _attempt in range(2):
+        before = os.stat(path)
+        digest = sha256_of(path)
+        after = os.stat(path)
+        before_key = (before.st_dev, before.st_ino, before.st_size,
+                      before.st_mtime_ns, before.st_ctime_ns)
+        after_key = (after.st_dev, after.st_ino, after.st_size,
+                     after.st_mtime_ns, after.st_ctime_ns)
+        if before_key == after_key:
+            return digest, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+    raise RuntimeError(f"file changed while hashing: {path}")
 
 
 def sha1_path_hex(container_path: str) -> str:
@@ -144,58 +217,101 @@ def check_version(skip: bool):
 # ---------------------------------------------------------------------------
 # content-hash index (our own; Immich's checksum is synthetic and useless here)
 # ---------------------------------------------------------------------------
-def open_index(path: str) -> sqlite3.Connection:
+def open_index(path: str, library_id: str) -> sqlite3.Connection:
     db = sqlite3.connect(path)
-    db.execute("create table if not exists files("
-               "path text primary key, sha256 text not null, "
-               "size integer not null, mtime real not null)")
+    columns = {row[1] for row in db.execute("pragma table_info(files)")}
+    if columns and "library_id" not in columns:
+        # Preserve the existing baseline and assign it to the library for which
+        # the old single-library index was created. ctime_ns=0 forces one safe
+        # rehash after migration.
+        db.execute("alter table files rename to files_v1")
+        db.execute("create table files("
+                   "library_id text not null, path text not null, sha256 text not null, "
+                   "size integer not null, mtime_ns integer not null, ctime_ns integer not null, "
+                   "primary key(library_id,path))")
+        db.execute(
+            "insert into files(library_id,path,sha256,size,mtime_ns,ctime_ns) "
+            "select ?,path,sha256,size,cast(mtime*1000000000 as integer),0 from files_v1",
+            (library_id,))
+        db.execute("drop table files_v1")
+        db.commit()
+    else:
+        db.execute("create table if not exists files("
+                   "library_id text not null, path text not null, sha256 text not null, "
+                   "size integer not null, mtime_ns integer not null, ctime_ns integer not null, "
+                   "primary key(library_id,path))")
     return db
 
 
-def scan_disk(host_roots, index: sqlite3.Connection):
-    """Return {host_path: sha256} for every asset file under host_roots,
+def scan_disk(host_roots, index: sqlite3.Connection, library_id: str,
+              mounts, exclusion_patterns):
+    """Return {host_path: (sha256,size,mtime_ns,ctime_ns)} under host_roots,
     reusing the indexed hash when size+mtime are unchanged (only new/changed
     files are hashed)."""
-    prior = {p: (h, sz, mt) for p, h, sz, mt
-             in index.execute("select path, sha256, size, mtime from files")}
+    prior = {p: (h, sz, mt, ct) for p, h, sz, mt, ct in index.execute(
+        "select path,sha256,size,mtime_ns,ctime_ns from files where library_id=?",
+        (library_id,))}
     current = {}
     hashed = 0
     for root in host_roots:
-        for dirpath, _dirs, names in os.walk(root):
+        for dirpath, dirs, names in os.walk(root):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
             for name in names:
-                if name.startswith(".") or name.endswith(SIDECAR_SUFFIX):
+                if name.startswith(".") or name.lower().endswith(SIDECAR_SUFFIX):
                     continue
                 fp = os.path.join(dirpath, name)
+                container_path = to_container(fp, mounts)
+                if any(fnmatch.fnmatchcase(container_path, pattern)
+                       for pattern in exclusion_patterns):
+                    continue
                 try:
                     st = os.stat(fp)
                 except FileNotFoundError:
                     continue
                 p = prior.get(fp)
-                if p and p[1] == st.st_size and p[2] == st.st_mtime:
-                    current[fp] = p[0]
+                if (p and p[1] == st.st_size and p[2] == st.st_mtime_ns
+                        and p[3] == st.st_ctime_ns):
+                    current[fp] = p
                 else:
-                    current[fp] = sha256_of(fp)
+                    current[fp] = stable_sha256(fp)
                     hashed += 1
     return current, prior, hashed
 
 
-def write_index(index: sqlite3.Connection, current):
-    index.execute("delete from files")
+def write_index(index: sqlite3.Connection, library_id: str, current):
+    index.execute("delete from files where library_id=?", (library_id,))
     index.executemany(
-        "insert into files(path, sha256, size, mtime) values(?,?,?,?)",
-        [(p, h, os.stat(p).st_size, os.stat(p).st_mtime)
-         for p, h in current.items() if os.path.exists(p)])
+        "insert into files(library_id,path,sha256,size,mtime_ns,ctime_ns) "
+        "values(?,?,?,?,?,?)",
+        [(library_id, p, h, size, mtime_ns, ctime_ns)
+         for p, (h, size, mtime_ns, ctime_ns) in current.items()])
     index.commit()
+
+
+def index_after_results(current, prior, moves, ambiguous, actions):
+    """Advance resolved paths while retaining unresolved move evidence."""
+    result = dict(current)
+    resolved = {(a[3], a[4]) for a in actions}
+    unresolved = [(old_h, new_h) for old_h, new_h, _sha in moves
+                  if (old_h, new_h) not in resolved]
+    for _hash, old_paths, new_paths, _why in ambiguous:
+        unresolved.extend((old_h, new_h) for old_h in old_paths for new_h in new_paths)
+    for old_h, new_h in unresolved:
+        result.pop(new_h, None)
+        if old_h in prior:
+            result[old_h] = prior[old_h]
+    return result
 
 
 # ---------------------------------------------------------------------------
 def detect_moves(current, prior):
     """Match now-missing indexed paths to freshly-appeared paths by sha256.
     Returns (moves, ambiguous) where moves=[(old_host,new_host,sha)]."""
-    prior_by_path = {p: h for p, (h, _sz, _mt) in prior.items()}
+    prior_by_path = {p: values[0] for p, values in prior.items()}
+    current_hashes = {p: values[0] for p, values in current.items()}
     cur_paths = set(current)
     missing = {p: h for p, h in prior_by_path.items() if p not in cur_paths}
-    appeared = {p: h for p, h in current.items() if p not in prior_by_path}
+    appeared = {p: h for p, h in current_hashes.items() if p not in prior_by_path}
 
     # index missing/appeared by hash
     def by_hash(d):
@@ -207,7 +323,7 @@ def detect_moves(current, prior):
     miss_h, app_h = by_hash(missing), by_hash(appeared)
     # a hash still present somewhere in current (besides the appeared spot) means
     # the file was COPIED, not moved -> don't touch.
-    cur_h = by_hash(current)
+    cur_h = by_hash(current_hashes)
 
     moves, ambiguous = [], []
     for h, new_paths in app_h.items():
@@ -238,19 +354,65 @@ def classify(moves, mounts, library_id):
         paths.append(to_container(new_h, mounts))
     rows = {}
     if paths:
-        tsv = "\n".join(paths)
+        paths_csv = copy_csv((p,) for p in paths)
+        auto_albums = ",".join(f"'{aid}'::uuid" for aid in sorted(AUTO_ALBUM_IDS))
+        auto_archive_albums = ",".join(
+            f"'{aid}'::uuid" for aid in sorted(AUTO_ARCHIVE_ALBUM_IDS))
         out = psql(
             "create temp table want(p text);\n"
-            "copy want from stdin;\n" + tsv + "\n\\.\n"
-            'select a."originalPath", a.id, a."libraryId", a."isOffline", '
-            'a."deletedAt" is not null, '
-            'exists (select 1 from stack s where s."primaryAssetId" = a.id) '
-            'from asset a join want w on a."originalPath" = w.p;')
+            "copy want from stdin with (format csv);\n" + paths_csv + "\\.\n"
+            + f'''select json_build_object(
+              'originalPath',a."originalPath", 'id',a.id, 'ownerId',a."ownerId",
+              'libraryId',a."libraryId", 'isExternal',a."isExternal",
+              'isOffline',a."isOffline", 'deletedAt',a."deletedAt",
+              'status',a.status, 'checksum',encode(a.checksum,'hex'),
+              'checksumAlgorithm',a."checksumAlgorithm",
+              'isStackPrimary',exists (select 1 from stack s where s."primaryAssetId"=a.id),
+              'curation',array_remove(array[
+                case when a."isFavorite" then 'favorite' end,
+                case when a.visibility='locked' then 'locked visibility' end,
+                case when a.visibility='archive' and not exists (
+                  select 1 from album_asset aa where aa."assetId"=a.id
+                  and aa."albumId" in ({auto_archive_albums})
+                ) then 'archived' end,
+                case when a."isEdited" or exists (
+                  select 1 from asset_edit ae where ae."assetId"=a.id
+                ) then 'asset edit' end,
+                case when exists (
+                  select 1 from album_asset aa where aa."assetId"=a.id
+                  and aa."albumId" not in ({auto_albums})
+                ) then 'non-automatic album' end,
+                case when exists (
+                  select 1 from tag_asset ta where ta."assetId"=a.id
+                ) then 'tag' end,
+                case when exists (
+                  select 1 from shared_link_asset sla where sla."assetId"=a.id
+                ) then 'shared link' end,
+                case when exists (
+                  select 1 from asset_face af where af."assetId"=a.id
+                  and af."sourceType"='manual' and af."deletedAt" is null
+                ) then 'manual face' end,
+                case when exists (
+                  select 1 from asset_exif e where e."assetId"=a.id
+                  and coalesce(cardinality(e."lockedProperties"),0)>0
+                ) then 'locked metadata' end,
+                case when a."stackId" is not null and not exists (
+                  select 1 from asset_exif e where e."assetId"=a.id
+                  and nullif(e."autoStackId",'') is not null
+                ) then 'manual or unknown stack' end,
+                case when exists (
+                  select 1 from album al where al."albumThumbnailAssetId"=a.id
+                  and al.id not in ({auto_albums})
+                ) then 'non-automatic album cover' end
+              ],null)
+            )::text
+            from asset a join want w on a."originalPath"=w.p
+            where a."libraryId"='{library_id}';''')
         for line in out.strip().splitlines():
             if not line:
                 continue
-            opath, aid, lib, off, trashed, stackprim = line.split("\t")
-            rows[opath] = (aid, lib, off == "t", trashed == "t", stackprim == "t")
+            record = json.loads(line)
+            rows.setdefault(record["originalPath"], []).append(record)
 
     actions, notes = [], []
     seen_targets = set()
@@ -260,8 +422,14 @@ def classify(moves, mounts, library_id):
             notes.append(f"SKIP {new_h}: two moves target the same path")
             continue
         seen_targets.add(new_c)
-        src = rows.get(old_c)
-        dst = rows.get(new_c)
+        src_rows = rows.get(old_c, [])
+        dst_rows = rows.get(new_c, [])
+        if len(src_rows) > 1 or len(dst_rows) > 1:
+            notes.append(f"REFUSE {old_h} -> {new_h}: duplicate DB path rows "
+                         f"(source={len(src_rows)}, destination={len(dst_rows)})")
+            continue
+        src = src_rows[0] if src_rows else None
+        dst = dst_rows[0] if dst_rows else None
         if src is None:
             # No asset at the old path. Either it was already purged from trash
             # (>retention) or never existed. Nothing to preserve.
@@ -272,24 +440,40 @@ def classify(moves, mounts, library_id):
                 notes.append(f"LOST {old_h}: source asset gone and new path not yet "
                              f"imported; next scan will import it fresh")
             continue
-        src_id, src_lib, _src_off, _src_trashed, _src_stack = src
-        if src_lib != library_id:
-            notes.append(f"SKIP {old_h}: source asset is in a different library")
+        src_id = src["id"]
+        if (not src["isExternal"]
+                or src["checksumAlgorithm"] not in ("sha1", "sha1-path")):
+            notes.append(f"REFUSE {old_h}: source is not a normal external asset")
+            continue
+        if src["status"] != "active":
+            notes.append(f"REFUSE {old_h}: source status is {src['status']} "
+                         "(possibly intentionally trashed)")
+            continue
+        if src["deletedAt"] is not None and not src["isOffline"]:
+            notes.append(f"REFUSE {old_h}: source appears intentionally trashed")
             continue
         cksum = sha1_path_hex(new_c)
         if dst is None:
             actions.append(("repath", src_id, None, old_h, new_h, new_c, cksum))
         else:
-            dst_id, dst_lib, _o, _t, dst_stack = dst
-            if dst_lib != library_id:
-                notes.append(f"SKIP {new_h}: destination occupied by an asset in a "
-                             f"different library")
+            dst_id = dst["id"]
+            if (not dst["isExternal"] or dst["ownerId"] != src["ownerId"]
+                    or dst["checksumAlgorithm"] != "sha1-path"
+                    or dst["checksum"] != cksum or dst["status"] != "active"
+                    or dst["deletedAt"] is not None):
+                notes.append(f"REFUSE {new_h}: destination is not the expected "
+                             "fresh external-library import")
                 continue
-            if dst_stack:
+            if dst["curation"]:
+                notes.append(f"REFUSE {new_h}: destination duplicate has curation: "
+                             + ", ".join(dst["curation"]))
+                continue
+            if dst["isStackPrimary"]:
                 # Deleting a stack's primary asset would hit the NO ACTION FK on
-                # stack.primaryAssetId. Rare for a fresh dup; skip to be safe.
-                notes.append(f"SKIP {new_h}: duplicate asset is a stack primary; "
-                             f"resolve the stack in Immich, then re-run")
+                # stack.primaryAssetId. Stack provenance is not recorded, so log
+                # and refuse rather than guessing whether it was automatic.
+                notes.append(f"REFUSE {new_h}: duplicate is a stack primary; "
+                             "resolve or unstack it in Immich, then re-run")
                 continue
             # dst is the scan-created duplicate of the same bytes now at new_c.
             actions.append(("repath_del_dup", src_id, dst_id, old_h, new_h, new_c, cksum))
@@ -318,32 +502,46 @@ def main():
                          + ", ".join(f"{h}={c}" for h, c in DEFAULT_MOUNTS))
     ap.add_argument("--execute", action="store_true",
                     help="apply repaths + advance the index (default: dry run)")
+    ap.add_argument("--stop-server", action="store_true",
+                    help=f"stop/start {SERVER_UNIT} around execute-time DB changes")
+    ap.add_argument("--allow-running", action="store_true",
+                    help="execute while Immich runs (unsafe; scans can race DB writes)")
+    ap.add_argument("--move-sidecars", action="store_true",
+                    help="move a left-behind FILE.xmp after a successful repath")
     ap.add_argument("--skip-version-check", action="store_true")
     args = ap.parse_args()
 
     if os.geteuid() != 0:
         sys.exit("run as root (podman/zfs/file access)")
 
-    mounts = ([tuple(m.split("=", 1)) for m in args.mount] if args.mount
-              else DEFAULT_MOUNTS)
+    try:
+        library_id = str(uuid.UUID(args.library_id))
+    except ValueError:
+        sys.exit(f"invalid --library-id UUID: {args.library_id}")
+    mounts = parse_mounts(args.mount)
     check_version(args.skip_version_check)
 
-    # library exists + its import paths
-    row = psql("select \"importPaths\" from library where id = "
-               f"'{args.library_id}';").strip()
+    # Active library + JSON arrays (do not parse PostgreSQL array text by comma).
+    row = psql(
+        "select json_build_object('ownerId',\"ownerId\",'importPaths',\"importPaths\","
+        "'exclusionPatterns',\"exclusionPatterns\",'deletedAt',\"deletedAt\")::text "
+        f"from library where id='{library_id}';").strip()
     if not row:
-        sys.exit(f"library {args.library_id} not found (select id, name from library;)")
-    # importPaths is a Postgres text[] rendered as {\"/external/google\",...}
-    import_containers = [s.strip().strip('"') for s in row.strip("{}").split(",") if s.strip()]
+        sys.exit(f"library {library_id} not found")
+    library = json.loads(row)
+    if library["deletedAt"] is not None:
+        sys.exit(f"library {library_id} is deleted")
+    import_containers = [posixpath.normpath(p) for p in library["importPaths"]]
     if not import_containers:
-        sys.exit(f"library {args.library_id} has no import paths configured")
+        sys.exit(f"library {library_id} has no import paths configured")
     host_roots = [to_host(c, mounts) for c in import_containers]
     for r in host_roots:
         if not os.path.isdir(r):
             sys.exit(f"import path host dir missing: {r}")
 
-    index = open_index(args.index)
-    current, prior, hashed = scan_disk(host_roots, index)
+    index = open_index(args.index, library_id)
+    current, prior, hashed = scan_disk(
+        host_roots, index, library_id, mounts, library["exclusionPatterns"])
     moves, ambiguous = detect_moves(current, prior)
     print(f"index: {len(prior)} known -> {len(current)} on disk "
           f"({hashed} hashed this run); detected {len(moves)} move(s), "
@@ -353,7 +551,7 @@ def main():
 
     if not prior:
         if args.execute:
-            write_index(index, current)
+            write_index(index, library_id, current)
             print("first run: baseline recorded; re-run after moves to detect them")
         else:
             print("first run: index is empty and dry-run does not write it, so no "
@@ -367,7 +565,7 @@ def main():
                 return p[len(r) + 1:]
         return p
 
-    actions, notes = classify(moves, mounts, args.library_id)
+    actions, notes = classify(moves, mounts, library_id)
     for n in notes:
         print("  !", n)
     for kind, src_id, dst_id, old_h, new_h, _new_c, _ck in actions:
@@ -380,66 +578,116 @@ def main():
         print("dry run; re-run with --execute to apply + advance the index")
         return
     if not actions:
-        # nothing to repath, but still advance the index to current disk state
-        write_index(index, current)
-        print("no repaths needed; index advanced")
+        # Advance ordinary additions/deletions, but retain unresolved old/new
+        # evidence so REFUSE/ambiguous cases are logged again next run.
+        write_index(index, library_id,
+                    index_after_results(current, prior, moves, ambiguous, actions))
+        print("no repaths applied; index advanced without consuming unresolved moves")
         return
 
-    # --- snapshot + dump before any DB write --------------------------------
-    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    subprocess.run(["zfs", "snapshot", f"{ZFS_DATASET}@immich-detect-moves-{ts}"],
-                   check=True)
-    dump = f"/firstpool/family/immich/immich-db-pre-detect-moves-{ts}.sql.gz"
-    with open(dump, "wb") as f:
-        p1 = subprocess.Popen(["podman", "exec", "immich-database", "pg_dump",
-                               "-U", "postgres", "immich"], stdout=subprocess.PIPE)
-        subprocess.run(["gzip"], stdin=p1.stdout, stdout=f, check=True)
-        if p1.wait() != 0:
-            sys.exit("pg_dump failed")
-    print(f"snapshot {ZFS_DATASET}@immich-detect-moves-{ts}; db dump {dump}")
+    unit_was_active = subprocess.run(
+        ["systemctl", "is-active", "--quiet", SERVER_UNIT]).returncode == 0
+    if unit_was_active and not args.stop_server and not args.allow_running:
+        sys.exit(f"{SERVER_UNIT} is running; use --stop-server (recommended) "
+                 "or --allow-running")
+    stopped_here = False
+    try:
+        if unit_was_active and args.stop_server:
+            subprocess.run(["systemctl", "stop", SERVER_UNIT], check=True)
+            stopped_here = True
 
-    # --- one transaction: delete dups, then repath sources ------------------
-    dup_ids = [a[2] for a in actions if a[0] == "repath_del_dup"]
-    moves_tsv = "\n".join(f"{src_id}\t{new_c}\t{ck}"
-                          for _k, src_id, _d, _oh, _nh, new_c, ck in actions)
-    dups_tsv = "\n".join(dup_ids)
-    sql = "begin;\n"
-    if dup_ids:
-        sql += ("create temp table dups(id uuid);\n"
-                "copy dups from stdin;\n" + dups_tsv + "\n\\.\n"
-                "delete from asset where id in (select id from dups);\n")
-    sql += ("create temp table moves(id uuid, p text, ckhex text);\n"
-            "copy moves from stdin;\n" + moves_tsv + "\n\\.\n"
+        # Close the scan/user-edit race: after stopping Immich, re-read every
+        # source and destination and repeat all curation checks.
+        if stopped_here:
+            rechecked_actions, rechecked_notes = classify(moves, mounts, library_id)
+            for note in rechecked_notes:
+                print("  ! recheck:", note)
+            if rechecked_actions != actions:
+                print(f"execute-time recheck changed actions: {len(actions)} -> "
+                      f"{len(rechecked_actions)}")
+            actions = rechecked_actions
+        if not actions:
+            write_index(index, library_id,
+                        index_after_results(current, prior, moves, ambiguous, actions))
+            print("no safe repaths remain after execute-time recheck")
+            return
+
+        # --- snapshot + dump before any DB write ----------------------------
+        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        subprocess.run(["zfs", "snapshot", f"{ZFS_DATASET}@immich-detect-moves-{ts}"],
+                       check=True)
+        dump = f"/firstpool/family/immich/immich-db-pre-detect-moves-{ts}.sql.gz"
+        with open(dump, "wb") as f:
+            p1 = subprocess.Popen(["podman", "exec", "immich-database", "pg_dump",
+                                   "-U", "postgres", "immich"], stdout=subprocess.PIPE)
+            subprocess.run(["gzip"], stdin=p1.stdout, stdout=f, check=True)
+            if p1.wait() != 0:
+                raise RuntimeError("pg_dump failed")
+        print(f"snapshot {ZFS_DATASET}@immich-detect-moves-{ts}; db dump {dump}")
+
+        # Persist the recovery plan before committing anything.
+        undo = f"/firstpool/family/immich/immich-detect-moves-undo-{ts}.tsv"
+        with open(undo, "w") as u:
+            for _k, src_id, dst_id, old_h, _new_h, new_c, _ck in actions:
+                u.write(f"{src_id}\t{to_container(old_h, mounts)}\t{new_c}\t{dst_id or ''}\n")
+            u.flush()
+            os.fsync(u.fileno())
+
+        # --- one guarded transaction: delete dups, repath sources -----------
+        dup_ids = [a[2] for a in actions if a[0] == "repath_del_dup"]
+        dups_csv = copy_csv((dup_id,) for dup_id in dup_ids)
+        moves_csv = copy_csv((src_id, to_container(old_h, mounts), new_c, ck)
+                             for _k, src_id, _d, old_h, _nh, new_c, ck in actions)
+        sql = (
+            "begin;\n"
+            "create temp table dups(id uuid primary key);\n"
+            "copy dups from stdin with (format csv);\n" + dups_csv + "\\.\n"
+            "create temp table moves(id uuid primary key, oldp text, newp text, ckhex text);\n"
+            "copy moves from stdin with (format csv);\n" + moves_csv + "\\.\n"
             + f"""do $$
 declare n integer;
 begin
-  update asset a set "originalPath" = m.p,
-                     checksum = decode(m.ckhex, 'hex'),
-                     "checksumAlgorithm" = 'sha1Path',
-                     "isOffline" = false,
-                     "deletedAt" = null
-  from moves m where a.id = m.id;
+  delete from asset a using dups d
+  where a.id=d.id and a."libraryId"='{library_id}' and a."isExternal"=true;
+  get diagnostics n = row_count;
+  if n <> {len(dup_ids)} then
+    raise exception 'deleted % duplicates, expected {len(dup_ids)}', n;
+  end if;
+
+  update asset a set "originalPath"=m.newp,
+                     checksum=decode(m.ckhex,'hex'),
+                     "checksumAlgorithm"='sha1-path',
+                     "isOffline"=false,
+                     "deletedAt"=null
+  from moves m
+  where a.id=m.id and a."originalPath"=m.oldp
+    and a."libraryId"='{library_id}' and a."isExternal"=true;
   get diagnostics n = row_count;
   if n <> {len(actions)} then
     raise exception 'repathed % rows, expected {len(actions)}', n;
   end if;
 end $$;
 commit;\n""")
-    psql(sql)
-    print(f"repathed {len(actions)} asset(s); deleted {len(dup_ids)} duplicate(s)")
+        psql(sql)
+        print(f"repathed {len(actions)} asset(s); deleted {len(dup_ids)} duplicate(s)")
 
-    # --- best-effort: move left-behind sidecars, write undo log -------------
-    undo = f"/firstpool/family/immich/immich-detect-moves-undo-{ts}.tsv"
-    with open(undo, "w") as u:
-        for _k, src_id, dst_id, old_h, new_h, new_c, _ck in actions:
-            u.write(f"{src_id}\t{to_container(old_h, mounts)}\t{new_c}\t{dst_id or ''}\n")
-            if move_sidecar(old_h, new_h):
-                print(f"  moved sidecar {os.path.relpath(old_h)}{SIDECAR_SUFFIX}")
-    print(f"undo log: {undo}")
+        if args.move_sidecars:
+            for _k, _src_id, _dst_id, old_h, new_h, _new_c, _ck in actions:
+                if move_sidecar(old_h, new_h):
+                    print(f"  moved sidecar {disp(old_h)}{SIDECAR_SUFFIX}")
+        print(f"undo log: {undo}")
 
-    write_index(index, current)
-    print("index advanced to current disk state")
+        write_index(index, library_id,
+                    index_after_results(current, prior, moves, ambiguous, actions))
+        print("index advanced; unresolved moves retained for future runs")
+    finally:
+        if stopped_here:
+            subprocess.run(["systemctl", "start", SERVER_UNIT], check=True)
+            print(f"restarted {SERVER_UNIT}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except PsqlError as e:
+        sys.exit(str(e))
