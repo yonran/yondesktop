@@ -95,6 +95,16 @@ AUTO_ALBUM_IDS = {
     "c3e845fd-8bbd-4c9d-968f-c6535e73e477",  # Family
     "6ee340e1-7830-425f-9a29-7140aa8f737c",  # Lakewood Bumblebees (WhatsApp)
 }
+# Albums whose *archived* state is generated, not user curation. This is
+# deliberately just Lakewood, NOT the ~37 albums listed in
+# yon_exclusive_archiving_albums.sql. That trigger archives assets in many
+# user-curated albums too, but for those the album membership itself is the
+# curation signal (caught by the "non-automatic album" check), so their archive
+# state never needs excusing. Lakewood is the one album that is BOTH
+# auto-populated (yon_auto_add_to_family.sql) AND auto-archived, so a Lakewood
+# duplicate can be archived with zero user involvement — hence the only case
+# where "archived" must be discounted. Erring here only ever over-refuses (keeps
+# a duplicate we could have deleted), never over-deletes.
 AUTO_ARCHIVE_ALBUM_IDS = {"6ee340e1-7830-425f-9a29-7140aa8f737c"}
 
 
