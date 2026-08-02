@@ -6,21 +6,37 @@
 # talks to Forgejo's API from the browser as its git backend, which is why
 # CORS is enabled for the site origin below.
 #
-# Data lives on ZFS (/firstpool/family/forgejo) so it is covered by the
-# existing zfs-backup-module snapshots to backuppool.
+# Data lives on the root SSD (/var/lib/forgejo), NOT on ZFS. It was on
+# /firstpool/family/forgejo until 2026-08-02, moved because it was the *sole*
+# writer to firstpool and was keeping the HDD mirror from ever spinning down:
+# Forgejo's SQLite WAL is touched every few seconds while the service is up,
+# which dirties a ZFS txg every 5s forever. Measured 2026-08-02 -- a 90s
+# snapshot diff of firstpool/family had exactly two entries, data/forgejo.db-wal
+# and data/forgejo.db-shm, and with forgejo stopped the pool went to literally
+# zero write ops and ndirty=0 on every txg.
+#
+# The cost of moving is that zfs-backup-module no longer covers this data as a
+# side effect of snapshotting firstpool/family. The forgejo-dump timer below
+# replaces that: a daily `forgejo dump` written *into* /firstpool/family, which
+# is snapshotted and replicated to backuppool as before. That is one brief
+# spin-up per day rather than a permanent one.
+#
+# Note /var/lib/forgejo is on the small root SSD (nvme0n1p2, ~46G, and already
+# fairly full) -- same constraint the runner-cache-prune timer at the bottom of
+# this file exists for. 67MB as of the move; watch it if repos grow.
 #
 # ---------------------------------------------------------------------------
 # MANUAL (non-declarative) setup — everything done by hand on 2026-07-05/06.
 # Redo these if the state dir or /etc/secrets is ever lost. The forgejo CLI
 # needs the env vars shown or it reads the wrong config:
 #   BIN=$(systemctl cat forgejo | grep ExecStart= | sed 's/ExecStart=//; s/ .*//')
-#   FJ() { sudo -u forgejo env GITEA_WORK_DIR=/firstpool/family/forgejo \
-#          GITEA_CUSTOM=/firstpool/family/forgejo/custom "$BIN" "$@"; }
+#   FJ() { sudo -u forgejo env GITEA_WORK_DIR=/var/lib/forgejo \
+#          GITEA_CUSTOM=/var/lib/forgejo/custom "$BIN" "$@"; }
 #
 # 1. State dir (before first start; the module's bootstrap fails without it):
-#      sudo mkdir -p /firstpool/family/forgejo/custom/conf
-#      sudo chown -R forgejo:forgejo /firstpool/family/forgejo
-#      sudo chmod 750 /firstpool/family/forgejo
+#      sudo mkdir -p /var/lib/forgejo/custom/conf
+#      sudo chown -R forgejo:forgejo /var/lib/forgejo
+#      sudo chmod 750 /var/lib/forgejo
 # 2. Admin user (registration is disabled, so users are created here):
 #      FJ admin user create --admin --username yonran --email yonathan@gmail.com --random-password
 #    (initial random password was changed after first login)
@@ -44,8 +60,9 @@
     enable = true;
     # sqlite is plenty for a couple of users; avoids running postgres for this
     database.type = "sqlite3";
-    # ZFS so repos are snapshotted + replicated by zfs-backup-module
-    stateDir = "/firstpool/family/forgejo";
+    # Root SSD, deliberately not ZFS -- see the header. Backed up by the
+    # forgejo-dump timer below rather than by living inside firstpool/family.
+    stateDir = "/var/lib/forgejo";
     lfs.enable = true;
     settings = {
       server = {
@@ -117,13 +134,11 @@
   # public DNS record lives in Cloudflare (managed by cloudflare-tofu).
   networking.hosts."127.0.0.1" = [ "git.yonathan.org" ];
 
-  # Same ZFS-mount coupling as immich: don't start before
-  # /firstpool/family is mounted, stop when it unmounts.
+  # No firstpool-family.mount coupling any more: as of the 2026-08-02 move the
+  # state dir is on the root SSD, so Forgejo is independent of the HDD pool and
+  # can serve while the disks stay spun down. (Immich still has that coupling;
+  # its library really is on firstpool.) Only forgejo-dump below touches ZFS.
   systemd.services.forgejo = {
-    requires = [ "firstpool-family.mount" ];
-    after = [ "firstpool-family.mount" ];
-    partOf = [ "firstpool-family.mount" ];
-    unitConfig.RequiresMountsFor = "/firstpool/family";
     # Don't autostart at boot -- forgejo-proxy pulls this in on the first
     # connection. BindsTo (rather than PartOf/Requires) is what makes the
     # proxy exiting on idle also stop Forgejo. Deliberately no `after` here
@@ -254,6 +269,65 @@
       OnCalendar = "hourly";
       Persistent = true;
       RandomizedDelaySec = "5m";
+    };
+  };
+
+  # Backup. Since the 2026-08-02 move to /var/lib/forgejo (see header), this
+  # data is no longer swept up by zfs-backup-module's firstpool/family
+  # snapshots, so it needs an explicit path back onto ZFS. `forgejo dump` is
+  # the supported mechanism and produces one zip containing the database,
+  # repositories, custom/ and data/ -- restoring from it does not depend on
+  # this Nix config being intact.
+  #
+  # It writes into /firstpool/family, so the dump *is* covered by the existing
+  # snapshot + replication to backuppool with no changes there. That is the
+  # only thing in this module that touches the HDD pool now: one ~70MB write a
+  # day, i.e. a single brief spin-up, instead of a WAL churning every 5s.
+  #
+  # Deliberately does NOT require forgejo.service. `forgejo dump` reads the
+  # database and repos directly, so it works with the service asleep -- making
+  # it depend on a running Forgejo would wake it nightly for no reason and
+  # reset the proxy's idle clock.
+  systemd.services.forgejo-dump = {
+    description = "Daily forgejo dump onto ZFS (replaces the old stateDir-on-ZFS backup)";
+    # The dump target is on firstpool; don't run at all if the pool is absent
+    # (a failed unit here would otherwise just be noise during a pool outage).
+    unitConfig.RequiresMountsFor = "/firstpool/family";
+    serviceConfig = {
+      Type = "oneshot";
+      User = "forgejo";
+      Group = "forgejo";
+      # forgejo dump unpacks into a temp dir first; keep that off the nearly
+      # full root SSD and out of /tmp's tmpfs (the zip is ~70MB but grows
+      # with the repos).
+      PrivateTmp = false;
+    };
+    environment = {
+      GITEA_WORK_DIR = config.services.forgejo.stateDir;
+      GITEA_CUSTOM = "${config.services.forgejo.stateDir}/custom";
+    };
+    script = ''
+      set -euo pipefail
+      dest=/firstpool/family/forgejo-backup
+      mkdir -p "$dest/tmp"
+      ${config.services.forgejo.package}/bin/forgejo dump \
+        --type zip \
+        --tempdir "$dest/tmp" \
+        --file "$dest/forgejo-dump-$(date +%Y%m%d).zip"
+      # Keep a fortnight. Dumps are self-contained, and ZFS snapshots on
+      # firstpool/family already provide the longer history behind these.
+      ${pkgs.findutils}/bin/find "$dest" -maxdepth 1 -name 'forgejo-dump-*.zip' \
+        -mtime +14 -delete
+      rm -rf "$dest/tmp"
+    '';
+  };
+  systemd.timers.forgejo-dump = {
+    description = "Daily Forgejo dump to ZFS";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "daily";
+      Persistent = true;
+      RandomizedDelaySec = "30m";
     };
   };
 
