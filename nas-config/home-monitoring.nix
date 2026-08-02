@@ -55,7 +55,12 @@ in
       exporters = {
         node = {
           enable = true;
-          enabledCollectors = [ "systemd" ];
+          # textfile: picks up the ZFS pool-health metrics written by
+          # zfs-textfile-collector below. node_exporter's built-in "zfs"
+          # collector only exposes ARC/dbuf/abd kstats -- there is no upstream
+          # metric for pool health, vdev error counts or scrub age.
+          enabledCollectors = [ "systemd" "textfile" ];
+          extraFlags = [ "--collector.textfile.directory=/var/lib/node-exporter-textfile" ];
           port = 9100;
         };
         smartctl = {
@@ -153,14 +158,32 @@ in
               annotations:
                 summary: "SMART failure on {{ $labels.device }}"
                 description: "SMART reports device failing: {{ $labels.device }}. Investigate and replace the disk."
+            # A sleeping disk and a broken one both set exit-status bit 1
+            # (value 2): the smartctl man page lists it as "device open
+            # failed, did not return IDENTIFY, OR device is in a low-power
+            # mode (see -n)". Plain `> 0` therefore fires on every drive that
+            # successfully spins down -- which, once spindown was actually
+            # fixed on 2026-08-02, meant sda and sdc alerting purely for
+            # working as intended.
+            #
+            # smartctl_device_power_mode (from the custom fork, PR #327) is
+            # what separates the two: that PR deliberately keeps exporting
+            # power_mode alongside the exit status for low-power
+            # --nocheck=standby responses, so "bit 1 set AND power_mode
+            # present" == asleep, while a genuine open failure has no
+            # power_mode to match against and still alerts.
+            #
+            # ata_value <= 1 covers all the sleeping states, not just
+            # standby: -1=sleep, 0=standby, 1=standby_y. Awake values are
+            # 64/65 (active_nv_*), 128-131 (idle*) and 255 (active_or_idle).
             - alert: SmartctlExporterError
-              expr: smartctl_device_smartctl_exit_status > 0
+              expr: smartctl_device_smartctl_exit_status > 0 unless on(device) smartctl_device_power_mode <= 1
               for: 10m
               labels:
                 severity: warning
               annotations:
                 summary: "smartctl exporter error on {{ $labels.device }}"
-                description: "smartctl exit status non-zero. Device may be sleeping or inaccessible."
+                description: "smartctl exit status non-zero and the device is not in a low-power state, so this is not just a spun-down disk. Device may be inaccessible."
             - alert: SmartTempHighWarn
               expr: smartctl_device_temperature{temperature_type="current"} >= 55
               for: 5m
@@ -283,8 +306,155 @@ in
               annotations:
                 summary: "Battery critically low ({{ $value }}%) on battery power"
                 description: "AC offline and BAT0 at {{ $value }}%. Imminent unclean shutdown if mains power is not restored."
+          - name: zfs
+            rules:
+            # Fed by zfs-textfile-collector below. Until 2026-08-02 there was
+            # no ZFS alerting at all: a pool going DEGRADED/FAULTED/SUSPENDED
+            # was reported only by ZED email, which is a single unmonitored
+            # channel -- and pool suspension via the USB/xHCI wedge is a
+            # failure this box has actually hit repeatedly.
+            - alert: ZfsPoolNotOnline
+              expr: zfs_pool_health != 0
+              for: 2m
+              labels:
+                severity: critical
+              annotations:
+                summary: "ZFS pool {{ $labels.pool }} is not ONLINE"
+                description: "zfs_pool_health={{ $value }} (0=ONLINE 1=DEGRADED 2=FAULTED 3=OFFLINE 4=REMOVED 5=UNAVAIL 6=SUSPENDED 9=UNKNOWN). Check `zpool status`."
+            # Any nonzero read/write/cksum counter. On firstpool (mirror) ZFS
+            # will have self-healed, but a rising counter still means a disk or
+            # the USB path is misbehaving. On backuppool (single disk, no
+            # redundancy) it means unrepairable damage.
+            - alert: ZfsPoolErrors
+              expr: zfs_pool_read_errors + zfs_pool_write_errors + zfs_pool_checksum_errors > 0
+              for: 5m
+              labels:
+                severity: warning
+              annotations:
+                summary: "ZFS errors on pool {{ $labels.pool }}"
+                description: "Nonzero read/write/cksum counters on {{ $labels.pool }}. Investigate, then `zpool clear` once the cause is understood."
+            # Scrub liveness. This is the alert that would have caught
+            # backuppool's scrub being canceled on 2026-06-18 and never rerun
+            # -- unnoticed for six weeks. Scrubs are monthly; 45d allows for a
+            # long run plus the randomized delay before complaining.
+            - alert: ZfsScrubTooOld
+              expr: (time() - zfs_pool_scrub_last_finish_timestamp_seconds) > 45 * 24 * 3600 and zfs_pool_scrub_in_progress == 0
+              for: 1h
+              labels:
+                severity: warning
+              annotations:
+                summary: "ZFS pool {{ $labels.pool }} has not been scrubbed recently"
+                description: "Last completed scrub on {{ $labels.pool }} was more than 45 days ago and none is running. The scrub timer may have stopped firing."
+            # The collector itself failing is a real signal, not just missing
+            # data: `zpool status` HANGS when a pool is suspended, so the
+            # scrape going stale is often the first symptom of exactly the
+            # outage we most want to know about.
+            - alert: ZfsCollectorStale
+              expr: (time() - zfs_textfile_last_run_timestamp_seconds) > 1800 or absent(zfs_textfile_last_run_timestamp_seconds)
+              for: 10m
+              labels:
+                severity: warning
+              annotations:
+                summary: "ZFS textfile collector is stale"
+                description: "zfs-textfile-collector has not completed in over 30 minutes. `zpool status` may be hanging on a suspended pool."
         '')
       ];
+    };
+
+    # ZFS pool health -> node_exporter textfile collector.
+    #
+    # Every zpool invocation is wrapped in `timeout`: a suspended pool makes
+    # `zpool status` block indefinitely, and this unit must still publish
+    # (scrape_success=0) rather than hang forever. Same lesson as the
+    # `timeout 25 zpool clear` in the watchdog in configuration.nix.
+    systemd.services.zfs-textfile-collector = {
+      description = "Export ZFS pool health/scrub metrics for node_exporter";
+      serviceConfig = {
+        Type = "oneshot";
+        StateDirectory = "node-exporter-textfile";
+        StateDirectoryMode = "0755";
+      };
+      path = [ config.boot.zfs.package pkgs.coreutils pkgs.gawk pkgs.gnugrep pkgs.gnused ];
+      script = ''
+        set -u
+        dir=/var/lib/node-exporter-textfile
+        tmp="$dir/zfs.prom.$$"
+
+        {
+          echo "# HELP zfs_pool_health Pool health (0=ONLINE 1=DEGRADED 2=FAULTED 3=OFFLINE 4=REMOVED 5=UNAVAIL 6=SUSPENDED 9=UNKNOWN)"
+          echo "# TYPE zfs_pool_health gauge"
+          echo "# HELP zfs_pool_read_errors Cumulative read errors on the pool row of zpool status"
+          echo "# TYPE zfs_pool_read_errors gauge"
+          echo "# HELP zfs_pool_write_errors Cumulative write errors on the pool row of zpool status"
+          echo "# TYPE zfs_pool_write_errors gauge"
+          echo "# HELP zfs_pool_checksum_errors Cumulative checksum errors on the pool row of zpool status"
+          echo "# TYPE zfs_pool_checksum_errors gauge"
+          echo "# HELP zfs_pool_scrub_last_finish_timestamp_seconds Unix time the last scrub finished (0 if never/unknown)"
+          echo "# TYPE zfs_pool_scrub_last_finish_timestamp_seconds gauge"
+          echo "# HELP zfs_pool_scrub_in_progress Whether a scrub is currently running"
+          echo "# TYPE zfs_pool_scrub_in_progress gauge"
+          echo "# HELP zfs_pool_scrape_success Whether zpool status could be read for this pool"
+          echo "# TYPE zfs_pool_scrape_success gauge"
+
+          # `zpool list` can itself hang; if it does we emit nothing per-pool
+          # and the staleness alert covers us.
+          pools=$(timeout 20 zpool list -H -o name 2>/dev/null || true)
+
+          for p in $pools; do
+            status=$(timeout 30 zpool status "$p" 2>/dev/null) || status=""
+            if [ -z "$status" ]; then
+              echo "zfs_pool_scrape_success{pool=\"$p\"} 0"
+              continue
+            fi
+            echo "zfs_pool_scrape_success{pool=\"$p\"} 1"
+
+            health=$(timeout 20 zpool list -H -o health "$p" 2>/dev/null || echo UNKNOWN)
+            case "$health" in
+              ONLINE) hv=0 ;; DEGRADED) hv=1 ;; FAULTED) hv=2 ;; OFFLINE) hv=3 ;;
+              REMOVED) hv=4 ;; UNAVAIL) hv=5 ;; SUSPENDED) hv=6 ;; *) hv=9 ;;
+            esac
+            echo "zfs_pool_health{pool=\"$p\"} $hv"
+
+            # The pool's own row in the config tree carries the aggregate
+            # READ/WRITE/CKSUM counters. Match it by name in column 1.
+            set -- $(echo "$status" | awk -v p="$p" '$1 == p && NF >= 5 { print $3, $4, $5; exit }')
+            echo "zfs_pool_read_errors{pool=\"$p\"} ''${1:-0}"
+            echo "zfs_pool_write_errors{pool=\"$p\"} ''${2:-0}"
+            echo "zfs_pool_checksum_errors{pool=\"$p\"} ''${3:-0}"
+
+            scan=$(echo "$status" | grep -E '^[[:space:]]*scan:' || true)
+            if echo "$scan" | grep -q 'in progress'; then
+              echo "zfs_pool_scrub_in_progress{pool=\"$p\"} 1"
+            else
+              echo "zfs_pool_scrub_in_progress{pool=\"$p\"} 0"
+            fi
+            # Both "…with 0 errors on <date>" and "scrub canceled on <date>"
+            # end with a date; anything else (e.g. "none requested") yields 0.
+            when=$(echo "$scan" | sed -n 's/.* on \(.*\)$/\1/p')
+            ts=0
+            if [ -n "$when" ]; then
+              ts=$(date -d "$when" +%s 2>/dev/null || echo 0)
+            fi
+            echo "zfs_pool_scrub_last_finish_timestamp_seconds{pool=\"$p\"} $ts"
+          done
+
+          echo "# HELP zfs_textfile_last_run_timestamp_seconds Unix time this collector last completed"
+          echo "# TYPE zfs_textfile_last_run_timestamp_seconds gauge"
+          echo "zfs_textfile_last_run_timestamp_seconds $(date +%s)"
+        } > "$tmp"
+
+        # Atomic swap: node_exporter may read the directory at any moment and a
+        # half-written file would surface as a parse error / missing metrics.
+        mv -f "$tmp" "$dir/zfs.prom"
+      '';
+    };
+    systemd.timers.zfs-textfile-collector = {
+      description = "Refresh ZFS pool metrics for node_exporter";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "2min";
+        OnUnitActiveSec = "5min";
+      };
     };
 
     # Enable and configure Blackbox exporter
