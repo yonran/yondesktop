@@ -203,6 +203,36 @@ let
     #   -S 24  (2m):  STANDBY within 4 minutes
     #   -S 1   (5s):  STANDBY within 30 seconds
     ${pkgs.hdparm}/bin/hdparm -S 24 "$DEVICE"
+
+    # SCT Error Recovery Control (a.k.a. TLER/ERC), 70 = 7.0 seconds.
+    #
+    # With ERC disabled a drive that hits a marginal sector retries internally
+    # for up to ~2 minutes. The kernel's SCSI timeout is 30s (see
+    # /sys/block/*/device/timeout), so the kernel gives up FIRST and resets the
+    # bus. On this box every disk hangs off the TerraMaster USB DAS, and a bus
+    # reset there is the first domino of the known xHCI-wedge cascade: DAS
+    # disconnects -> ZFS pools suspend -> hung reboot (see the r8152/xhci notes
+    # at the top of this file). Capping recovery at 7s makes the drive report
+    # the error quickly instead, so ZFS just repairs the block from the mirror.
+    #
+    # Checked 2026-08-02: all five disks support the command, but only sda
+    # (ST12000NM0538, a Seagate enterprise drive) shipped with it enabled at
+    # 70/70. sdc/sdd/sde/sdf were all "Disabled".
+    #
+    # ERC is volatile -- it resets on power cycle -- which is exactly why this
+    # lives in the udev-triggered per-device unit rather than being set once.
+    DEV_NAME="$(${pkgs.coreutils}/bin/basename "$DEVICE")"
+    if ${pkgs.smartmontools}/bin/smartctl -l scterc "$DEVICE" 2>&1 \
+         | grep -q 'SCT Error Recovery Control'; then
+      ${pkgs.smartmontools}/bin/smartctl -l scterc,70,70 "$DEVICE" >/dev/null 2>&1 || true
+    fi
+    # Verify rather than trust: some drives accept the command and ignore it.
+    # If ERC is not actually active, do the opposite fix -- let the kernel wait
+    # longer than the drive's worst-case recovery so it never resets the bus.
+    if ! ${pkgs.smartmontools}/bin/smartctl -l scterc "$DEVICE" 2>&1 \
+           | grep -qE 'Read: +70'; then
+      echo 180 > "/sys/block/$DEV_NAME/device/timeout" || true
+    fi
   '';
 
   # Disable the TX-segmentation offloads on the Realtek RTL8153 USB NIC (driver: r8152).
@@ -362,6 +392,64 @@ in
   boot.zfs.extraPools = [ "firstpool" "backuppool" ];
   # Don't prompt for encryption keys at boot - use web UI instead
   boot.zfs.requestEncryptionCredentials = false;
+
+  # Scheduled scrubs. Until 2026-08-02 there were none -- scrubs were run by
+  # hand, and the record showed why that doesn't hold: firstpool last completed
+  # 2026-06-21, and backuppool's was *canceled* on 2026-06-18 and never rerun.
+  # A scrub is what turns silent bit-rot into a repair while the mirror still
+  # has a good copy, so it needs to be automatic.
+  #
+  # Monthly, not the module's weekly default: firstpool's last full scrub took
+  # 2 days 15 hours, so weekly would leave the pool scrubbing ~40% of the time.
+  #
+  # Only firstpool here. backuppool is deliberately scrubbed on a different
+  # week (see the timer below) rather than adding it to `pools`: every disk in
+  # this box shares one USB DAS, so scrubbing both pools at once would put
+  # three drives' worth of sustained reads through a single link that already
+  # has a history of wedging under load.
+  services.zfs.autoScrub = {
+    enable = true;
+    pools = [ "firstpool" ];
+    # First Sunday of the month, 03:00.
+    interval = "Sun *-*-1..7 03:00:00";
+    randomizedDelaySec = "30min";
+  };
+
+  # backuppool's scrub, offset two weeks from firstpool's so the two never
+  # overlap on the shared USB bus. Single-disk pool (~3.8T), so this is a much
+  # shorter run than firstpool's.
+  systemd.services.zfs-scrub-backuppool = {
+    description = "ZFS scrub of backuppool";
+    after = [ "zfs-import.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      # -w waits for completion so the unit's runtime reflects the real scrub
+      # and a failure is visible in `systemctl status` rather than fire-and-forget.
+      #
+      # The in-progress guard mirrors what the upstream autoScrub module does:
+      # ZFS resumes an interrupted scrub automatically on import, so after a
+      # crash+reboot a scrub can already be running when the timer fires, and a
+      # plain `zpool scrub` would then fail with "currently scrubbing". Wait for
+      # the running one instead of erroring.
+      ExecStart = pkgs.writeShellScript "zfs-scrub-backuppool" ''
+        if ${config.boot.zfs.package}/bin/zpool status backuppool | grep -q "scrub in progress"; then
+          exec ${config.boot.zfs.package}/bin/zpool wait -t scrub backuppool
+        else
+          exec ${config.boot.zfs.package}/bin/zpool scrub -w backuppool
+        fi
+      '';
+    };
+  };
+  systemd.timers.zfs-scrub-backuppool = {
+    description = "Monthly scrub of backuppool (offset from firstpool's)";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      # Third Sunday of the month, 03:00.
+      OnCalendar = "Sun *-*-15..21 03:00:00";
+      Persistent = true;
+      RandomizedDelaySec = "30min";
+    };
+  };
 
   # Load software watchdog module (softdog) for system hang protection
   # Intel TCO hardware watchdog isn't available on this MacBook Pro hardware,
