@@ -420,6 +420,53 @@ One-time manual setup (done 2026-07-07):
    `album.create`, `albumAsset.create`. See the permission table in
    google-photos-tools `sync/README.md`.
 
+## Immich integrity checks (disabled 2026-08-02)
+
+All three of Immich's `integrityChecks` are **disabled**: `missingFiles`,
+`untrackedFiles`, and `checksumFiles`. Rationale: nothing outside Immich
+modifies these files, and bit rot is already covered far better by ZFS, which
+checksums every block and repairs from redundancy on scrub. The checksum pass
+in particular was pure disk wear — it read file contents for a full hour every
+night (its default `timeLimit`) without ever finishing a pass over the ~52k
+asset library, checkpointing and resuming indefinitely.
+
+**This lives in Immich's runtime system config, not in nix.** It is stored as
+a `jsonb` blob in postgres and will silently revert to the defaults (all
+enabled, hourly-budgeted checksum scan) on a DB restore or fresh install.
+There is no declarative option in `modules/immich.nix`; the only declarative
+alternative is `IMMICH_CONFIG_FILE`, which was rejected because it makes the
+whole admin UI read-only and would put the OAuth client secret in the
+world-readable nix store.
+
+To inspect or re-apply:
+
+```
+sudo podman exec immich-database psql -U postgres -d immich -t -A \
+  -c "select jsonb_pretty(value->'integrityChecks') from system_metadata where key='system-config';"
+
+# re-disable (then restart: a direct DB write bypasses the config-reload event)
+sudo podman exec immich-database psql -U postgres -d immich -c \
+  "UPDATE system_metadata SET value = jsonb_set(value,'{integrityChecks}','{
+     \"missingFiles\":   {\"enabled\": false, \"cronExpression\": \"0 03 * * *\"},
+     \"untrackedFiles\": {\"enabled\": false, \"cronExpression\": \"0 03 * * *\"},
+     \"checksumFiles\":  {\"enabled\": false, \"cronExpression\": \"0 03 * * *\",
+                          \"timeLimit\": 3600000, \"percentageLimit\": 1}}'::jsonb,true)
+   WHERE key='system-config';"
+sudo systemctl restart podman-immich-server.service
+```
+
+Note the `LibraryService` scan (external-library import) is deliberately left
+**enabled** — it is not an integrity check. It is how new files under
+`/firstpool/family/photos` get imported, and it is also the only mtime-based
+change detection Immich has: it stats every external asset nightly and
+compares against the stored `fileModifiedAt`. Internal (uploaded) assets have
+no equivalent mtime pass — for those it was existence-or-hash, nothing between.
+
+**Gotcha: Immich's cron schedules are UTC, not local.** The container shell
+reports PDT, but Node — which schedules the crons and writes the log
+timestamps — runs in UTC. So the "3 AM" defaults actually fired at 8 PM PDT,
+and all timestamps in `podman logs immich-server` are UTC.
+
 ## Monitoring and Email Alerts
 
 This repo configures a local monitoring stack and email alerting for disk space, SMART, and ZFS events.
