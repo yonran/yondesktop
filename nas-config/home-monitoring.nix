@@ -60,7 +60,13 @@ in
         };
         smartctl = {
           enable = true;
-          # Poll every 5 minutes (greater than hdparm -S 10 = 50s)
+          # Poll every 5 minutes. This MUST stay greater than the drives'
+          # hdparm standby timer (-S 24 = 2min, see hdparmSetScript in
+          # configuration.nix) -- each poll of an awake drive resets its
+          # standby countdown, so a poll interval shorter than the timer
+          # means no drive can ever spin down. Raising this is safe for
+          # spindown but delays SMART alerting; lowering it below 2min
+          # silently breaks spindown again.
           maxInterval = "5m";
           # Leave devices empty to autodiscover; set specific /dev/disk/by-id/* to restrict
           devices = [ ];

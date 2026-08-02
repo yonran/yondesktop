@@ -184,8 +184,25 @@ let
     if ! ${pkgs.hdparm}/bin/hdparm -B "$DEVICE" 2>&1 | grep -q "not supported"; then
       ${pkgs.hdparm}/bin/hdparm -B 127 "$DEVICE"
     fi
-    # Always set sleep timer
-    ${pkgs.hdparm}/bin/hdparm -S 120 "$DEVICE"
+    # Always set sleep timer.
+    #
+    # -S 24 = 2 minutes, and it MUST stay below the smartctl_exporter poll
+    # interval (5m, see home-monitoring.nix). That ordering is load-bearing,
+    # not a tuning preference. The exporter runs `smartctl -n standby`
+    # (--smartctl.powermode-check=standby, its default), which only avoids
+    # *waking* a drive that is already asleep; on an awake drive it still
+    # issues SMART READ DATA, and that access resets the ATA standby
+    # countdown. So with timer >= poll interval the countdown is reset before
+    # it can ever expire and the drive never sleeps -- a deadlock, since the
+    # poll is only gentle once the drive is already down.
+    #
+    # This was broken from 2026-06-21 (when the timer was raised to -S 120 =
+    # 10 minutes, inverting the ordering) until 2026-08-02. Measured on the
+    # idle sdc, which is in no pool and had ~zero I/O since boot:
+    #   -S 120 (10m): still ACTIVE_OR_IDLE after 13 minutes
+    #   -S 24  (2m):  STANDBY within 4 minutes
+    #   -S 1   (5s):  STANDBY within 30 seconds
+    ${pkgs.hdparm}/bin/hdparm -S 24 "$DEVICE"
   '';
 
   # Disable the TX-segmentation offloads on the Realtek RTL8153 USB NIC (driver: r8152).
@@ -1291,7 +1308,7 @@ in
     ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x8086", ATTR{device}=="0x15d3", TEST=="power/control", ATTR{power/control}="on"
   '';
   systemd.services."hdparm-set@" = {
-    description = "Set hdparm -S 120 (sleep after 10 minutes) and -B 127 (APM) on newly added disks %I";
+    description = "Set hdparm -S 24 (sleep after 2 minutes) and -B 127 (APM) on newly added disks %I";
     serviceConfig.Type = "oneshot";
     serviceConfig.ExecStart = "${hdparmSetScript} /dev/%I";
   };
