@@ -874,7 +874,28 @@ in
         reverse_proxy unix//run/grafana-proxy.sock
       }
 
-      # Forgejo git forge (see modules/forgejo.nix)
+      # Forgejo Actions runner API, routed straight to Forgejo's own socket,
+      # bypassing forgejo-proxy. This is what makes Forgejo's idle shutdown
+      # possible: the runner long-polls FetchTask over a permanently open
+      # connection, so if this went through the proxy its connection count
+      # would never reach zero and --exit-idle-time would never fire. The
+      # runner is bound to forgejo.service (see modules/forgejo.nix), so it
+      # only ever talks to this while Forgejo is already up; when Forgejo is
+      # asleep the socket is absent and this 502s, but nothing is calling it.
+      # Covers both the runner RPC (/api/actions) and artifact upload/download
+      # (/api/actions_pipeline) -- both mounted under this prefix by Forgejo.
+      # Must precede @git below: `handle` blocks are mutually exclusive and
+      # match in source order, so the more specific matcher has to come first.
+      @gitrunner {
+        host git.yonathan.org
+        path /api/actions*
+      }
+      handle @gitrunner {
+        reverse_proxy unix//run/forgejo/forgejo.sock
+      }
+
+      # Forgejo git forge (see modules/forgejo.nix -- forgejo-proxy.socket
+      # lazily starts Forgejo on connection, stops it after 10min idle)
       @git host git.yonathan.org
       handle @git {
         # Rate limit login attempts
@@ -891,7 +912,7 @@ in
           }
         }
 
-        reverse_proxy 127.0.0.1:3030
+        reverse_proxy unix//run/forgejo-proxy.sock
       }
 
       # Pocket ID OIDC identity provider (see modules/pocket-id.nix)
