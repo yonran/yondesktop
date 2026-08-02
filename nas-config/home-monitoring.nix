@@ -649,6 +649,18 @@ in
         global = {
           smtp_from = config.services.home-monitoring.alertEmail.fromAddress;
           smtp_smarthost = config.services.home-monitoring.alertEmail.smtpSmarthost;
+          # The smarthost is the *local* postfix on 127.0.0.1:25, which does not
+          # advertise STARTTLS. Alertmanager's require_tls defaults to true, so
+          # every notification failed with:
+          #   'require_tls' is true (default) but "127.0.0.1:25" does not
+          #   advertise the STARTTLS extension
+          # ...meaning NO alert from this box has ever been delivered. Found
+          # 2026-08-02 in the alertmanager journal, failing on that morning's
+          # real SmartctlExporterError alerts ("notify retry canceled after 16
+          # attempts"). Encrypting a loopback hop to an MTA on the same machine
+          # buys nothing; postfix does the real TLS on the way out to Gmail
+          # (smtp_tls_security_level = "encrypt" in modules/email.nix).
+          smtp_require_tls = false;
         };
         route = {
           group_by = [ "alertname" "instance" ];
