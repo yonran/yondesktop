@@ -297,12 +297,32 @@ in
     services.sb-exporter.secretFile = "/etc/sb-exporter.env";
 
     # Enable Grafana
+    # Only listens on a Unix socket in its RuntimeDirectory -- fronted by
+    # grafana-proxy (systemd-socket-proxyd, below), which lazily starts this
+    # service on first connection and stops it after --exit-idle-time of no
+    # open connections. This is a single-user home dashboard, so the
+    # steady-state RAM is worth trading for a ~2s cold-start on first hit
+    # after being idle. Caveat: Grafana Live opens a WebSocket
+    # (/api/live/ws) for as long as a dashboard tab stays open in a
+    # browser, which counts as an open connection -- idle-out only begins
+    # once that tab is closed, not just when you stop looking at it.
+    #
+    # Unix sockets rather than localhost TCP ports deliberately, on both
+    # hops (Grafana<->proxy here, and Caddy<->proxy in configuration.nix's
+    # @grafana block): a TCP port picked here can silently collide with
+    # something else already bound to it host-wide (this happened -- 3001
+    # turned out to already be a published port of the immich-server
+    # container, see modules/immich.nix -- and produced a confusing
+    # "address already in use" that had nothing to do with either service).
+    # A socket path is namespaced to this unit (Grafana's is cleaned up by
+    # systemd on every stop), so there's no shared numbering space left to
+    # collide on, and no port needs opening in the firewall at all.
     services.grafana = {
       enable = true;
       settings = {
         server = {
-          http_addr = "0.0.0.0";
-          http_port = 3000;
+          protocol = "socket";
+          socket = "/run/grafana/grafana.sock";
           # Public URL behind Caddy; required so the OAuth redirect_uri is
           # https://grafana.yonathan.org/login/generic_oauth (the callback
           # registered on the Pocket ID client) instead of localhost:3000.
@@ -368,6 +388,50 @@ in
       "grafana_oauth_client_secret:/etc/secrets/grafana_oauth_client_secret.cred"
     ];
 
+    # Don't autostart Grafana at boot -- it only starts when grafana-proxy's
+    # socket gets a connection (below) and requires it. BindsTo (rather than
+    # just PartOf/Requires) is what makes grafana-proxy exiting on idle also
+    # stop this: BindsTo means "if the unit I'm bound to becomes inactive,
+    # for any reason, I become inactive too". Deliberately no `after` here
+    # pointing back at grafana-proxy -- grafana-proxy already has
+    # `Requires=` + `After=grafana.service` to start Grafana first, and
+    # adding the reverse ordering here would create a start-order cycle.
+    systemd.services.grafana.wantedBy = lib.mkForce [ ];
+    systemd.services.grafana.bindsTo = [ "grafana-proxy.service" ];
+
+    # Public-facing socket for Grafana: systemd owns this listening socket
+    # directly (independent of grafana-proxy.service's own lifecycle), so it
+    # keeps accepting connections even while everything behind it is asleep.
+    # A Unix socket, not a TCP port -- Caddy is the only client (see the
+    # @grafana block in configuration.nix), so there's no need to expose
+    # this host-wide or open a firewall port for it. SocketGroup=caddy lets
+    # Caddy connect without running this socket world-writable.
+    systemd.sockets.grafana-proxy = {
+      description = "Grafana proxy socket (wakes Grafana on connection)";
+      wantedBy = [ "sockets.target" ];
+      listenStreams = [ "/run/grafana-proxy.sock" ];
+      socketConfig = {
+        SocketMode = "0660";
+        SocketGroup = "caddy";
+      };
+    };
+
+    # The proxy: forwards to Grafana's real Unix socket, starting
+    # Grafana first if it isn't already running, and cleanly exits itself
+    # after 10 minutes with zero open connections -- which in turn stops
+    # Grafana via the BindsTo= above. connections-max is set to the type's
+    # max instead of the systemd-socket-proxyd default of 256, since a
+    # concurrency cap serves no purpose for a single-user dashboard and 256
+    # is an arbitrary number to hit an inexplicable ceiling on.
+    systemd.services.grafana-proxy = {
+      description = "Grafana socket proxy with idle shutdown";
+      requires = [ "grafana.service" ];
+      after = [ "grafana.service" ];
+      serviceConfig = {
+        ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --exit-idle-time=600 --connections-max=4294967295 ${config.services.grafana.settings.server.socket}";
+      };
+    };
+
     # Alertmanager for e-mailing Prometheus alerts
     services.prometheus.alertmanager = {
       enable = true;
@@ -404,7 +468,6 @@ in
 
     # Open necessary ports in the firewall
     networking.firewall.allowedTCPPorts = [
-      config.services.grafana.settings.server.http_port
       config.services.prometheus.port
       config.services.prometheus.exporters.node.port
       config.services.prometheus.exporters.smartctl.port

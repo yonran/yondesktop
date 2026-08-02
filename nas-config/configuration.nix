@@ -867,10 +867,11 @@ in
         reverse_proxy 127.0.0.1:2283
       }
 
-      # Grafana
+      # Grafana (see grafana-proxy.socket in home-monitoring.nix -- lazily
+      # starts Grafana on connection, stops it after 10min idle)
       @grafana host grafana.yonathan.org
       handle @grafana {
-        reverse_proxy 127.0.0.1:3000
+        reverse_proxy unix//run/grafana-proxy.sock
       }
 
       # Forgejo git forge (see modules/forgejo.nix)
