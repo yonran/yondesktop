@@ -630,27 +630,6 @@ in
     openFirewall = true; # UDP 41641 for direct (non-DERP) connections
   };
 
-  # Jellyfin media server
-  # - Listens on 8096 (HTTP) and optionally 8920 (HTTPS)
-  # - Expose on LAN by opening firewall
-  # - Enable VAAPI hardware acceleration by granting access to render/video
-  services.jellyfin = {
-    enable = true;
-    openFirewall = true; # open 8096/8920
-  };
-
-  # Constrain Jellyfin to a single read-only media path using systemd sandboxing.
-  # Expose your desired media directory at /srv/jellyfin-media inside the service
-  # and hide the rest of the storage roots.
-  systemd.tmpfiles.rules = [
-    # Ensure Jellyfin writable paths exist before namespacing
-    "d /var/lib/jellyfin 0750 jellyfin jellyfin -"
-    "d /var/cache/jellyfin 0750 jellyfin jellyfin -"
-    "d /var/log/jellyfin 0750 jellyfin jellyfin -"
-    # Bind target for media inside the sandbox
-    "d /srv/jellyfin-media 0755 jellyfin jellyfin -"
-  ];
-
   # Hardware watchdog configuration to auto-reboot on kernel hangs/freezes
   # Uses Intel TCO (Timer/Watchdog) hardware watchdog (iTCO_wdt module)
   # This will catch ZFS hangs, kernel panics, and complete system freezes
@@ -684,80 +663,6 @@ in
     '';
   };
 
-  systemd.services.jellyfin = {
-    requires = [ "firstpool-family.mount" ];
-    after = [ "firstpool-family.mount" "local-fs.target" ];
-    partOf = [ "firstpool-family.mount" ];
-    unitConfig.RequiresMountsFor = "/firstpool/family";
-    serviceConfig = {
-      # File-system lockdown: only write to state/cache/logs; media is read-only.
-      # mkForce overrides the jellyfin module's own ProtectSystem=true (added in 26.05).
-      ProtectSystem = lib.mkForce "strict";
-      ProtectHome = true;
-      PrivateTmp = true;
-      NoNewPrivileges = true;
-      ProtectControlGroups = true;
-      ProtectKernelLogs = true;
-      ProtectKernelModules = true;
-      ProtectKernelTunables = true;
-      RestrictSUIDSGID = true;
-      # Avoid JIT/CLR issues during startup
-      # LockPersonality and MemoryDenyWriteExecute disabled for .NET runtime
-      CapabilityBoundingSet = "";
-      AmbientCapabilities = "";
-      RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
-      ReadWritePaths = [ 
-        "/var/lib/jellyfin"
-        "/var/cache/jellyfin"
-        "/var/log/jellyfin"
-      ];
-      # Create standard state/cache/log directories with correct ownership
-      StateDirectory = "jellyfin";
-      CacheDirectory = "jellyfin";
-      LogsDirectory = "jellyfin";
-      # Bind the allowed media directory into a dedicated path inside the unit's namespace (read-only)
-      BindReadOnlyPaths = [ 
-        "/firstpool/family/media:/firstpool/family/media"
-      ];
-      TemporaryFileSystem = [
-        # “This is useful to hide files or directories not relevant to the processes invoked by the unit,
-        # while necessary files or directories can be still accessed
-        # by combining with BindPaths= or BindReadOnlyPaths=:”
-        # https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#TemporaryFileSystem=
-        "/firstpool"
-      ];
-      # Hide common storage roots to reduce what the service can see
-      InaccessiblePaths = [ 
-        "/home"
-        "/root"
-        "/mnt"
-        "-/Primary"
-        "-/Stuff"
-      ];
-      # Restrict device access: allow only GPU render/card for VAAPI
-      DevicePolicy = "closed";
-      DeviceAllow = [
-        # Allow all DRM (Direct Rendering Manager) character devices (e.g., /dev/dri/card*, /dev/dri/renderD*)
-        # DRM char devices use major 226; wildcard minor to cover cardN and renderDNN.
-        "char-226:* rw"
-      ];
-      # Keep access to standard pseudo devices granted by DevicePolicy=closed
-      # (/dev/null, /dev/zero, /dev/random, /dev/urandom, /dev/tty, etc.).
-    };
-  };
-
-  # Hardware acceleration (VAAPI) for Jellyfin transcoding
-  # Newer NixOS uses hardware.graphics (opengl options are deprecated)
-  hardware.graphics = {
-    enable = true;
-    extraPackages = with pkgs; [
-      intel-media-driver # Intel iHD (Gen9+)
-      intel-vaapi-driver # Intel i965 (older gens); renamed from vaapiIntel in nixpkgs 25.11
-      libva-vdpau-driver # renamed from vaapiVdpau in nixpkgs 25.11
-      libvdpau-va-gl
-    ];
-  };
-  users.users.jellyfin.extraGroups = [ "video" "render" ];
   # Allow Caddy to connect to the zfs-unlock-web Unix socket
   users.users.caddy.extraGroups = [ "zfs-unlock" ];
   # Grant Home Assistant access to the SkyConnect Zigbee dongle (/dev/ttyUSB0)
@@ -885,7 +790,6 @@ in
                 "Grafana"        https://grafana.yonathan.org/       icon "las la-chart-line"
                 "Immich"         https://photos.yonathan.org/        icon "las la-images"
                 "Forgejo"        https://git.yonathan.org/           icon "las la-code-branch"
-                "Jellyfin"       https://jellyfin.yonathan.org/      icon "las la-film"
                 "Home Assistant" https://homeassistant.yonathan.org/ icon "las la-home"
               }
             }
@@ -963,26 +867,6 @@ in
         reverse_proxy 127.0.0.1:2283
       }
 
-      @jellyfin host jellyfin.yonathan.org
-      handle @jellyfin {
-        # Rate limit only auth endpoints, then proxy everything
-        rate_limit {
-          zone auth_zone {
-            key {remote_host}
-            events 3
-            window 60s
-
-            # POST on specific auth endpoints
-            match {
-              method POST
-              path /Users/authenticatebyname
-            }
-          }
-        }
-
-        reverse_proxy 127.0.0.1:8096
-      }
-
       # Grafana
       @grafana host grafana.yonathan.org
       handle @grafana {
@@ -1053,7 +937,7 @@ in
       # RustDesk API/admin server (see modules/rustdesk-api.nix). Auth is
       # native to the app (password now, OIDC-only via Pocket ID once
       # bootstrapped — see the module header) — same posture as
-      # Immich/Jellyfin/Forgejo/Home Assistant/Pocket ID below, not the
+      # Immich/Forgejo/Home Assistant/Pocket ID below, not the
       # Caddy-layer `authorize with mypolicy` pattern used for
       # unlock.yonathan.org/prometheus.yonathan.org. No IP restriction on
       # /_admin: unlike id.yonathan.org's /setup (genuinely unauthenticated,
@@ -1325,9 +1209,9 @@ in
   services.mbpfan.lowTemp = 45;   # below this: minimum fan
   services.mbpfan.highTemp = 50;  # start ramping here
   services.mbpfan.maxTemp = 70;   # full speed at/above here
-  # Optional: cap peak CPU heat (Intel turbo is currently fully on). Jellyfin transcodes via
-  # VAAPI, so a turbo cap barely affects real workload; trade-off is slightly slower CPU-bound
-  # bursts. Uncomment to limit the P-state to 80% and lower peak temps near the battery:
+  # Optional: cap peak CPU heat (Intel turbo is currently fully on). Trade-off is slightly
+  # slower CPU-bound bursts. Uncomment to limit the P-state to 80% and lower peak temps near
+  # the battery:
   # systemd.tmpfiles.rules = [ "w /sys/devices/system/cpu/intel_pstate/max_perf_pct - - - - 80" ];
 
   # spin down spinning disks

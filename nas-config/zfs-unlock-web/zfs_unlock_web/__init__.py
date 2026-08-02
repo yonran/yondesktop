@@ -35,7 +35,6 @@ SERVICE_DATASET = "firstpool/family"
 DEPENDENT_SERVICES = [
     "podman-immich-server.service",
     "podman-immich-database.service",
-    "jellyfin.service",
     "samba-smbd.service",
 ]
 
@@ -110,7 +109,7 @@ def mount_dataset(dataset):
 
 def start_dependent_services():
     """Start services that depend on SERVICE_DATASET being mounted."""
-    for unit in ["immich-stack.target", "jellyfin.service", "samba-smbd.service"]:
+    for unit in ["immich-stack.target", "samba-smbd.service"]:
         run_command(
             ["sudo", "/run/current-system/sw/bin/systemctl", "start", unit]
         )

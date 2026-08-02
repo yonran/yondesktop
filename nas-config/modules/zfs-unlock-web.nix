@@ -100,10 +100,6 @@ in {
               options = [ "NOPASSWD" ];
             }
             {
-              command = "/run/current-system/sw/bin/systemctl start jellyfin.service";
-              options = [ "NOPASSWD" ];
-            }
-            {
               command = "/run/current-system/sw/bin/systemctl start samba-smbd.service";
               options = [ "NOPASSWD" ];
             }

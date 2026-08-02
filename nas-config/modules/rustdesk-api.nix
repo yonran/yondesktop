@@ -11,7 +11,7 @@
 #
 # Auth model: OIDC is configured INSIDE the app itself against Pocket ID
 # (id.yonathan.org), not via Caddy's caddy-security layer — same posture as
-# Immich/Jellyfin/Forgejo/Home Assistant/Pocket ID itself elsewhere in this
+# Immich/Forgejo/Home Assistant/Pocket ID itself elsewhere in this
 # Caddyfile (Caddy does TLS + rate-limits the login endpoint, the app owns
 # its own auth). Password login is disabled once OIDC is confirmed working
 # (see step-by-step setup below), so Pocket ID becomes the only way in.

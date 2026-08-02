@@ -98,7 +98,7 @@
   # public DNS record lives in Cloudflare (managed by cloudflare-tofu).
   networking.hosts."127.0.0.1" = [ "git.yonathan.org" ];
 
-  # Same ZFS-mount coupling as jellyfin/immich: don't start before
+  # Same ZFS-mount coupling as immich: don't start before
   # /firstpool/family is mounted, stop when it unmounts.
   systemd.services.forgejo = {
     requires = [ "firstpool-family.mount" ];
