@@ -399,6 +399,38 @@ in
     systemd.services.grafana.wantedBy = lib.mkForce [ ];
     systemd.services.grafana.bindsTo = [ "grafana-proxy.service" ];
 
+    # Gate "started" on Grafana actually answering, so the first request after
+    # an idle teardown doesn't 502.
+    #
+    # Grafana's unit is Type=exec, which only means "the binary was exec'd" --
+    # systemd marks the unit active before Grafana has bound its unix socket.
+    # grafana-proxy is ordered After=grafana.service, but with Type=exec that
+    # ordering guarantees nothing useful: the proxy would connect to a socket
+    # that doesn't exist yet and hand Caddy a 502. (Grafana takes long enough
+    # to bind that a reload 502'd too, not just the very first hit.)
+    # ExecStartPost keeps the unit in "activating" until it returns, which is
+    # what makes the After= ordering meaningful again. Forgejo needs none of
+    # this -- it's Type=notify, which is why it never showed this symptom.
+    systemd.services.grafana.serviceConfig.ExecStartPost =
+      let
+        socket = config.services.grafana.settings.server.socket;
+      in
+      [
+        (pkgs.writeShellScript "grafana-wait-ready" ''
+          # /api/health is unauthenticated; any HTTP response means Grafana is
+          # listening, so curl's exit status is the readiness signal (no -f --
+          # we don't care *what* it answers, only that it answers).
+          for _ in $(seq 1 600); do
+            if ${pkgs.curl}/bin/curl -s -o /dev/null --unix-socket ${socket} http://localhost/api/health; then
+              exit 0
+            fi
+            sleep 0.1
+          done
+          echo "grafana did not accept connections on ${socket} within 60s" >&2
+          exit 1
+        '')
+      ];
+
     # Public-facing socket for Grafana: systemd owns this listening socket
     # directly (independent of grafana-proxy.service's own lifecycle), so it
     # keeps accepting connections even while everything behind it is asleep.
