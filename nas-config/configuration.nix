@@ -969,7 +969,10 @@ in
           }
         }
 
-        reverse_proxy 127.0.0.1:2283
+        # See immich-proxy.socket in modules/immich.nix -- lazily starts the
+        # immich-server and machine-learning containers on connection, stops
+        # them after 10min idle.
+        reverse_proxy unix//run/immich-proxy.sock
       }
 
       # Grafana (see grafana-proxy.socket in home-monitoring.nix -- lazily

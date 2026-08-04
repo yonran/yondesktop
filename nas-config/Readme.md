@@ -467,6 +467,64 @@ reports PDT, but Node — which schedules the crons and writes the log
 timestamps — runs in UTC. So the "3 AM" defaults actually fired at 8 PM PDT,
 and all timestamps in `podman logs immich-server` are UTC.
 
+## Immich socket activation (2026-08-04)
+
+`immich-server` and `immich-machine-learning` are started on demand and torn
+down when idle; `immich-database` and `immich-redis` stay resident. Measured
+anonymous memory at idle was ~470 MB + ~162 MB for the first pair against
+~1.4 MB + ~4.4 MB for the second, so this returns ~630 MB for most of the day
+and costs nothing where it would have hurt: valkey keeps holding the BullMQ
+queue, and `immich-detect-moves` can still reach postgres while the server is
+down.
+
+Layout (`modules/immich.nix`), the same shape as Forgejo and Grafana:
+
+- `immich-proxy.socket` owns `0.0.0.0:2283`, `0.0.0.0:3001` and
+  `/run/immich-proxy.sock`. The container now publishes only
+  `127.0.0.1:12283`, so the public ports are unchanged for LAN clients and
+  the mobile app.
+- `immich-proxy.service` is `systemd-socket-proxyd`, `Requires=` the server
+  and exits after 10 minutes with no connections.
+- `podman-immich-server` is `BindsTo=` the proxy; `machine-learning` is
+  `BindsTo=` the server (nothing outside the stack talks to ML, and the
+  server reaches it over container DNS during jobs — there is no socket to
+  activate on).
+
+Measured: cold wake through Caddy is **~9.3 s**, answered 200, no error page.
+
+Three things that had to be handled, all of which would bite again if this is
+ever rebuilt:
+
+1. **Readiness.** oci-containers uses `--sdnotify=conmon`, so systemd marks
+   the unit active when the container process exists — about ten seconds
+   before Node listens. An `ExecStartPost` polls `/api/server/ping` and holds
+   the unit in `activating` until it answers. Without it the first request
+   after idle hits a closed port (the same defect that made Grafana 502).
+2. **Exit 143.** `podman run` relays the container's SIGTERM death as exit
+   143, which systemd calls a failure. Harmless when the only stop was a
+   deploy; with idle teardown it would leave both units `failed` several times
+   a day and trip the node_exporter systemd collector. Fixed with
+   `SuccessExitStatus=143`.
+3. **Cron.** Immich schedules jobs in-process, so a sleeping server skips
+   them. Everything nightly is at two UTC ticks — 00:00 (external library scan
+   + memory generation, ~15 s) and 02:00 (database backup + cleanup, ~40 s).
+   NestJS registers the schedule at process start, so a tick that passes while
+   the server is booting is lost for the day: `immich-cron-poke.timer` fires
+   five minutes *before* each tick and the idle window carries the server
+   through. Cost is two 10-minute wakes a day.
+
+Operational gotchas:
+
+- `systemctl start`/`restart podman-immich-server` still behaves normally —
+  `BindsTo=` implies `Requires=`, so starting the container pulls the proxy up
+  with it rather than being undone by it (verified). Use it as before when a
+  direct DB write needs the server to re-read its config.
+- To keep Immich *down* for maintenance, stopping the container is not enough:
+  `immich-proxy.socket` stays armed and the next request from a phone starts
+  it again. Stop the socket too. `immich-detect-moves --stop-server` does this.
+- `podman logs immich-server` is empty whenever Immich is asleep; use
+  `journalctl -u podman-immich-server` for history across teardowns.
+
 ## Monitoring and Email Alerts
 
 This repo configures a local monitoring stack and email alerting for disk space, SMART, and ZFS events.

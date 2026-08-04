@@ -14,6 +14,12 @@ let
   DB_DATABASE_NAME = "immich";
   REDIS_HOSTNAME = "immich-redis";
   DB_HOSTNAME = "immich-database";
+  # Loopback port the immich-server container actually publishes. Clients never
+  # use it; immich-proxy owns the public 2283/3001 listeners and forwards here.
+  INTERNAL_PORT = 12283;
+  # How long immich-proxy waits with zero connections before tearing the stack
+  # down. Also the length of the wake-up window the cron poke below relies on.
+  IDLE_SECONDS = 600;
 in
 
 {
@@ -151,8 +157,11 @@ in
           "${EXTERNAL_PHOTOS}:/external:ro"
         ];
 
-        # Your pod exposed 2283:2283 — mirror that on the server
-        ports = [ "2283:2283/tcp" "3001:2283/tcp" ];
+        # Loopback-only, on a private port. The public 2283/3001 listeners now
+        # belong to immich-proxy.socket (below), which starts this container on
+        # the first connection and stops it once idle. Publishing 2283 here too
+        # would collide with that socket.
+        ports = [ "127.0.0.1:${toString INTERNAL_PORT}:2283/tcp" ];
 
         extraOptions = [
           "--network=podman"
@@ -289,19 +298,155 @@ in
     '';
   };
   
+  ############################################################################
+  # Socket activation with idle shutdown for immich-server + machine-learning.
+  #
+  # These two containers are the whole memory cost of Immich: measured resident
+  # anonymous memory is ~470 MB (server) + ~162 MB (machine-learning) against
+  # ~1.4 MB (postgres) + ~4.4 MB (valkey). Immich sits idle most of the day, so
+  # the server and the ML worker are started on the first connection and torn
+  # down once nothing has been connected for IDLE_SECONDS, returning ~630 MB.
+  #
+  # Postgres and valkey deliberately stay resident: they cost almost nothing,
+  # valkey holds the BullMQ job queue (a job interrupted by a teardown is
+  # retried from there), and immich-detect-moves talks to postgres directly
+  # while the server is down.
+  #
+  # Shape (same pattern as forgejo.nix / home-monitoring.nix):
+  #   immich-proxy.socket  owns 0.0.0.0:2283, 0.0.0.0:3001 and the unix socket
+  #                        Caddy uses; armed at boot, costs nothing
+  #   immich-proxy.service systemd-socket-proxyd, Requires= the server, so a
+  #                        connection pulls the server up; exits when idle
+  #   podman-immich-server BindsTo= the proxy, so the proxy exiting stops it
+  #   ...-machine-learning BindsTo= the server, started alongside it rather
+  #                        than lazily -- the server calls it from background
+  #                        jobs, not over a socket we could listen on
+  ############################################################################
+
   systemd.services.podman-immich-server = {
     requires = [ "firstpool-family.mount" "network-online.target" ];
     after = [ "firstpool-family.mount" "network-online.target" ];
     partOf = [ "immich-stack.target" "firstpool-family.mount" ];
-    wantedBy = [ "immich-stack.target" "firstpool-family.mount" ];
+    # Not started at boot or when the pool mounts any more -- immich-proxy pulls
+    # it in on the first connection, and BindsTo makes the proxy's idle exit
+    # stop it again. Deliberately no `after` pointing back at immich-proxy:
+    # the proxy is already After= this unit, so that would be a start-order
+    # cycle.
+    wantedBy = lib.mkForce [ ];
+    bindsTo = [ "immich-proxy.service" ];
     unitConfig.RequiresMountsFor = "/firstpool/family";
+    # oci-containers runs podman with --sdnotify=conmon, so systemd calls this
+    # unit active as soon as the container process exists -- roughly ten seconds
+    # before Node finishes booting and listens on 2283. Without this gate
+    # immich-proxy would start forwarding into a closed port and the request
+    # that woke Immich would fail. (Exactly the bug that made Grafana 502 on
+    # its first request after idle; see home-monitoring.nix.) Holding the unit
+    # in `activating` until the port answers restores the meaning of After=.
+    # TimeoutStartSec is 0 (infinite) in the generated unit, so the loop's own
+    # 240s bound is the real limit.
+    # `podman run` relays the container's SIGTERM death as exit 143, which
+    # systemd otherwise records as a failure. That was invisible when the only
+    # stop was a deploy (the unit restarted immediately), but an idle teardown
+    # happens many times a day and would leave both containers sitting in
+    # `failed` -- tripping `systemctl --failed` and the node_exporter systemd
+    # collector every time Immich went to sleep.
+    serviceConfig.SuccessExitStatus = "143";
+    serviceConfig.ExecStartPost = [
+      (pkgs.writeShellScript "immich-server-wait-ready" ''
+        for _ in $(seq 1 2400); do
+          if ${pkgs.curl}/bin/curl -fsS -o /dev/null --max-time 5 \
+              http://127.0.0.1:${toString INTERNAL_PORT}/api/server/ping; then
+            exit 0
+          fi
+          sleep 0.1
+        done
+        echo "immich-server did not answer /api/server/ping on ${toString INTERNAL_PORT} within 240s" >&2
+        exit 1
+      '')
+    ];
   };
 
   systemd.services.podman-immich-machine-learning = {
     requires = [ "network-online.target" ];
-    after = [ "network-online.target" ];
-    wantedBy = [ "immich-stack.target" ];
+    after = [ "network-online.target" "podman-immich-server.service" ];
     partOf = [ "immich-stack.target" ];
+    # Tied to the server's lifecycle rather than socket-activated on its own:
+    # nothing outside the stack talks to it, and the server reaches it by
+    # container DNS during background jobs, not through a socket systemd could
+    # hold. Starting it with the server means it is already warm when the first
+    # smart-search or face-detection job runs.
+    wantedBy = lib.mkForce [ "podman-immich-server.service" ];
+    bindsTo = [ "podman-immich-server.service" ];
+    # See the note on immich-server: exit 143 is a clean SIGTERM stop.
+    serviceConfig.SuccessExitStatus = "143";
+  };
+
+  systemd.sockets.immich-proxy = {
+    description = "Immich proxy socket (wakes Immich on connection)";
+    wantedBy = [ "sockets.target" ];
+    # The two TCP ports the immich-server container used to publish itself, so
+    # LAN clients and the mobile app keep working unchanged, plus a unix socket
+    # for Caddy (see the @photos block in configuration.nix).
+    listenStreams = [
+      "/run/immich-proxy.sock"
+      "0.0.0.0:2283"
+      "0.0.0.0:3001"
+    ];
+    socketConfig = {
+      SocketMode = "0660";
+      SocketGroup = "caddy";
+    };
+  };
+
+  systemd.services.immich-proxy = {
+    description = "Immich socket proxy with idle shutdown";
+    requires = [ "podman-immich-server.service" ];
+    after = [ "podman-immich-server.service" ];
+    serviceConfig.ExecStart =
+      "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd"
+      + " --exit-idle-time=${toString IDLE_SECONDS}"
+      # Default is 256; Immich's web client alone opens a websocket plus a
+      # burst of thumbnail requests per tab, and hitting the cap would stall
+      # connections rather than fail them.
+      + " --connections-max=4294967295"
+      + " 127.0.0.1:${toString INTERNAL_PORT}";
+  };
+
+  # Immich schedules work with in-process cron, so a sleeping server silently
+  # skips it. Everything it runs nightly is clustered at two ticks, both in UTC
+  # (Node inside the container ignores the mounted /etc/localtime):
+  #   00:00 UTC  external library scan + memory generation   (~15s, measured)
+  #   02:00 UTC  database backup + backup cleanup            (~40s, measured)
+  # NestJS schedules these on process start, so a tick that passes while the
+  # server is booting is lost for the day -- the poke has to land *before* the
+  # tick, not on it. Firing five minutes early and letting the idle window
+  # (IDLE_SECONDS) carry the server through gives a comfortable margin at both
+  # ends; AccuracySec keeps systemd from drifting the poke later.
+  #
+  # Poking the socket rather than `systemctl start podman-immich-server` is
+  # deliberate: the connection resets the proxy's idle clock, so the teardown
+  # is timed from the poke instead of from whenever traffic last happened.
+  #
+  # Cost: two 10-minute wakes per day.
+  systemd.services.immich-cron-poke = {
+    description = "Wake Immich so its scheduled jobs fire";
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart =
+        "${pkgs.curl}/bin/curl -fsS --max-time 120 --unix-socket /run/immich-proxy.sock"
+        + " http://localhost/api/server/ping";
+    };
+  };
+  systemd.timers.immich-cron-poke = {
+    description = "Wake Immich shortly before each of its cron ticks";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = [ "*-*-* 23:55:00 UTC" "*-*-* 01:55:00 UTC" ];
+      AccuracySec = "1s";
+      # A missed tick is gone; waking Immich after the fact would burn the
+      # window for nothing.
+      Persistent = false;
+    };
   };
 
   systemd.services.podman-immich-redis = {

@@ -87,6 +87,13 @@ ZFS_DATASET = "firstpool/family"
 DEFAULT_INDEX = "/firstpool/family/immich/detect-moves-index.sqlite"
 VERSION_URL = "http://localhost:2283/api/server/version"
 SERVER_UNIT = "podman-immich-server.service"
+# immich-server is socket-activated (immich-proxy.socket, see modules/
+# immich.nix). Stopping the container alone is not enough for --stop-server:
+# the socket stays armed, so the next request from a phone or a browser tab
+# would start Immich again in the middle of the guarded transaction. Disarm the
+# socket for the duration and re-arm it afterwards -- re-arming is what brings
+# Immich back, on the next request rather than immediately.
+PROXY_SOCKET = "immich-proxy.socket"
 SIDECAR_SUFFIX = ".xmp"
 # Inserted automatically by immich-triggers/yon_auto_add_to_family.sql. These
 # memberships are generated state, not evidence that a user curated a newly
@@ -603,7 +610,11 @@ def main():
     stopped_here = False
     try:
         if unit_was_active and args.stop_server:
-            subprocess.run(["systemctl", "stop", SERVER_UNIT], check=True)
+            # Order matters: disarm the socket first so nothing can race in
+            # between. Stopping the container also stops immich-proxy.service,
+            # which Requires= it.
+            subprocess.run(["systemctl", "stop", PROXY_SOCKET, SERVER_UNIT],
+                           check=True)
             stopped_here = True
 
         # Close the scan/user-edit race: after stopping Immich, re-read every
@@ -692,8 +703,8 @@ commit;\n""")
         print("index advanced; unresolved moves retained for future runs")
     finally:
         if stopped_here:
-            subprocess.run(["systemctl", "start", SERVER_UNIT], check=True)
-            print(f"restarted {SERVER_UNIT}")
+            subprocess.run(["systemctl", "start", PROXY_SOCKET], check=True)
+            print(f"re-armed {PROXY_SOCKET}; Immich starts on the next request")
 
 
 if __name__ == "__main__":
