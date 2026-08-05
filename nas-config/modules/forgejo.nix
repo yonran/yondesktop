@@ -249,10 +249,11 @@
   # deliberate: it goes through the same path as real traffic, so it also
   # resets the idle clock, giving any run it triggers a full window to finish.
   #
-  # Cost: each poke keeps Forgejo resident for --exit-idle-time (10min), i.e.
-  # ~1/6 duty cycle at hourly. There are currently *zero* scheduled workflows
-  # configured, so this is purely future-proofing -- lengthen the period or
-  # drop this timer entirely if the memory matters more than schedule latency.
+  # Cost: each poke keeps Forgejo resident for --exit-idle-time (10min). Daily
+  # rather than hourly because there are currently *zero* scheduled workflows
+  # configured, so hourly was spending a ~1/6 duty cycle on nothing. If a
+  # workflow with `on: schedule:` is ever added, shorten this: the period is
+  # the worst-case lateness that workflow will see.
   systemd.services.forgejo-schedule-poke = {
     description = "Wake Forgejo so due scheduled workflows are dispatched";
     serviceConfig = {
@@ -263,10 +264,10 @@
     };
   };
   systemd.timers.forgejo-schedule-poke = {
-    description = "Hourly wake-up so Forgejo dispatches due scheduled workflows";
+    description = "Daily wake-up so Forgejo dispatches due scheduled workflows";
     wantedBy = [ "timers.target" ];
     timerConfig = {
-      OnCalendar = "hourly";
+      OnCalendar = "daily";
       Persistent = true;
       RandomizedDelaySec = "5m";
     };

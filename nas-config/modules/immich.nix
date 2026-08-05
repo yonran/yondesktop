@@ -31,7 +31,12 @@ in
       IMMICH_VERSION=${IMMICH_VERSION}
       DB_PASSWORD=${DB_PASSWORD}
       IMMICH_HOST=0.0.0.0
-      IMMICH_LOG_LEVEL=debug
+      # `log`, not `debug`: debug added ~2700 lines/day (a healthcheck ping
+      # every 31s plus per-request LoggingInterceptor lines) with nothing
+      # reading them. Everything worth keeping -- the nightly LibraryService
+      # and DatabaseBackupService runs, which are the only evidence the cron
+      # poke worked -- logs at `log`.
+      IMMICH_LOG_LEVEL=log
       IMMICH_HELMET_FILE=true
       DB_USERNAME=${DB_USERNAME}
       DB_DATABASE_NAME=${DB_DATABASE_NAME}
@@ -113,7 +118,7 @@ in
         # The EnvironmentFile in Container is passed to the container
         environment = {
           IMMICH_HOST = "0.0.0.0";
-          IMMICH_LOG_LEVEL = "debug";
+          IMMICH_LOG_LEVEL = "log";
         };
 
         volumes = [
@@ -129,7 +134,21 @@ in
           "--health-interval=30s"
           "--health-timeout=20s"
           "--health-retries=5"
-          "--health-start-period=60s"
+          # Startup healthcheck instead of --health-start-period. Podman fires
+          # the first regular healthcheck immediately at container start, and
+          # `podman healthcheck run` exits non-zero when it fails -- even
+          # inside the start period, where the *recorded status* is correctly
+          # "starting". That left a failed transient systemd unit behind on
+          # every single start (measured: 28/day once idle teardown was on,
+          # both containers, every wake) and made any nixos-rebuild that
+          # observed one exit 4. A startup healthcheck is run on its own timer
+          # and its failures are expected, so they don't fail a unit; the
+          # regular healthcheck only begins once it passes. Verified with a
+          # control container: 5 failing runs in 35s without this, 0 with it.
+          "--health-startup-cmd=python3 healthcheck.py"
+          "--health-startup-interval=10s"
+          "--health-startup-retries=30"
+          "--health-startup-success=1"
           # Kill the container if the healthcheck fails (e.g. the gunicorn worker
           # wedges during fork at a busy boot) so systemd's Restart=on-failure
           # brings it back, instead of leaving it unhealthy forever. Mirrors immich-server.
@@ -172,7 +191,12 @@ in
           "--health-interval=30s"
           "--health-timeout=20s"
           "--health-retries=5"
-          "--health-start-period=60s"
+          # See the machine-learning container for why this is a startup
+          # healthcheck rather than --health-start-period.
+          "--health-startup-cmd=immich-healthcheck"
+          "--health-startup-interval=5s"
+          "--health-startup-retries=60"
+          "--health-startup-success=1"
           "--health-on-failure=kill"
         ];
 
@@ -384,13 +408,14 @@ in
   systemd.sockets.immich-proxy = {
     description = "Immich proxy socket (wakes Immich on connection)";
     wantedBy = [ "sockets.target" ];
-    # The two TCP ports the immich-server container used to publish itself, so
-    # LAN clients and the mobile app keep working unchanged, plus a unix socket
-    # for Caddy (see the @photos block in configuration.nix).
+    # 2283 is the port the container used to publish, kept so LAN clients and
+    # the mobile app work unchanged; the unix socket is for Caddy (see the
+    # @photos block in configuration.nix). The container also published 3001
+    # as a second alias for the same port -- dropped 2026-08-04, nothing but
+    # 127.0.0.1 was ever seen connecting to it.
     listenStreams = [
       "/run/immich-proxy.sock"
       "0.0.0.0:2283"
-      "0.0.0.0:3001"
     ];
     socketConfig = {
       SocketMode = "0660";
