@@ -479,10 +479,11 @@ down.
 
 Layout (`modules/immich.nix`), the same shape as Forgejo and Grafana:
 
-- `immich-proxy.socket` owns `0.0.0.0:2283`, `0.0.0.0:3001` and
-  `/run/immich-proxy.sock`. The container now publishes only
-  `127.0.0.1:12283`, so the public ports are unchanged for LAN clients and
-  the mobile app.
+- `immich-proxy.socket` owns `0.0.0.0:2283` and `/run/immich-proxy.sock`. The
+  container now publishes only `127.0.0.1:12283`, so 2283 is unchanged for LAN
+  clients and the mobile app. (The container also used to publish 3001 as a
+  second alias for the same port; dropped 2026-08-04, nothing but 127.0.0.1
+  was ever seen on it.)
 - `immich-proxy.service` is `systemd-socket-proxyd`, `Requires=` the server
   and exits after 10 minutes with no connections.
 - `podman-immich-server` is `BindsTo=` the proxy; `machine-learning` is
@@ -492,7 +493,7 @@ Layout (`modules/immich.nix`), the same shape as Forgejo and Grafana:
 
 Measured: cold wake through Caddy is **~9.3 s**, answered 200, no error page.
 
-Three things that had to be handled, all of which would bite again if this is
+Four things that had to be handled, all of which would bite again if this is
 ever rebuilt:
 
 1. **Readiness.** oci-containers uses `--sdnotify=conmon`, so systemd marks
@@ -512,6 +513,22 @@ ever rebuilt:
    the server is booting is lost for the day: `immich-cron-poke.timer` fires
    five minutes *before* each tick and the idle window carries the server
    through. Cost is two 10-minute wakes a day.
+4. **Startup healthchecks.** Podman fires the first *regular* healthcheck
+   immediately at container start, and `podman healthcheck run` exits non-zero
+   when it fails — even inside `--health-start-period`, where the recorded
+   status is correctly `starting`. Every container start therefore left a
+   failed transient systemd unit behind: 28 in one day once idle teardown was
+   on, and any `nixos-rebuild` that observed one exited 4, so
+   `deploy-over-ssh.sh` reported failure on a successful deploy. Both
+   containers now use `--health-startup-cmd` instead, which podman runs on its
+   own timer and whose failures are expected. Measured against a control
+   container: 5 failing runs in 35 s without it, 0 with it.
+
+Known cost, not a defect: every wake replays Immich's Nest bootstrap —
+~377 log lines, mostly the route table, at `log` level rather than `debug`.
+`IMMICH_LOG_LEVEL=warn` would silence it but would also hide the nightly
+`LibraryService`/`DatabaseBackupService` lines, which are the only evidence
+the cron poke worked. Left as is deliberately.
 
 Operational gotchas:
 
