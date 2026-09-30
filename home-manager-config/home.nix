@@ -461,8 +461,15 @@ in {
 
   # MacOS Preferences
   # defaults read -globalDomain InitialKeyRepeat
-  # Control Panel minimum InitialKeyRepeat is 15; I think 10 is better.
-  targets.darwin.defaults.NSGlobalDomain.InitialKeyRepeat = 10;
+  # Control Panel minimum InitialKeyRepeat is 15 (about 250ms; each unit is about 1/60 s).
+  # I prefer shorter, but below about 200ms WebKit (Safari, WKWebView apps) stops scrolling
+  # when you hold Space/PageDown/PageUp: the first press's 200ms scroll animation is still
+  # running when the first key repeat arrives and cancels the continuous scroll.
+  # https://bugs.webkit.org/show_bug.cgi?id=325797
+  # 13 is about 217ms, the smallest value above that threshold (10 = 167ms and 12 = 200ms
+  # stall or are borderline). Not yet tested on this machine. Applies only after logging out
+  # and back in. Revisit if that bug is fixed: 10 was the previous value.
+  targets.darwin.defaults.NSGlobalDomain.InitialKeyRepeat = 13;
   # Control Panel minimum KeyRepeat is 2
   targets.darwin.defaults.NSGlobalDomain.KeyRepeat = 2;
   targets.darwin.defaults.NSGlobalDomain.AppleShowScrollBars = "Always";
