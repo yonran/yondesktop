@@ -456,6 +456,7 @@ in {
             --exclude '.gemini/oauth_creds.json' \
             "$HOME/repos" "$HOME/Documents" \
             "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini" \
+            "$HOME/twitter-archive" \
             yonran@home.yonathan.org:/firstpool/family/yonran/macbook/
           echo "nas-backup completed $(date)"
         ''}"
@@ -464,6 +465,28 @@ in {
       ProcessType = "Background";
       StandardOutPath = "${config.xdg.dataHome}/nas-backup/stdout.log";
       StandardErrorPath = "${config.xdg.dataHome}/nas-backup/stderr.log";
+    };
+  };
+
+  # Nightly incremental Twitter/X archive sync (TweetHoarder + custom scripts in
+  # ~/repos/tweethoarder): likes/bookmarks/tweets → thread context → X Article
+  # bodies → media → offline viewer (~/twitter-archive). Auth is cookies read
+  # from Chrome, so it must run on this laptop (not a cloud routine).
+  # DB: ~/.local/share/tweethoarder/tweethoarder.db (log dir already exists).
+  # The script ends by snapshotting the DB into ~/twitter-archive, which
+  # nas-backup (02:30) copies to the NAS.
+  launchd.agents.tweethoarder-sync = lib.mkIf (!isWork) {
+    enable = true;
+    config = {
+      ProgramArguments = [ "${config.home.homeDirectory}/repos/tweethoarder/nightly_sync.sh" ];
+      EnvironmentVariables = {
+        UV = "${pkgs.uv}/bin/uv";
+        PATH = "${pkgs.uv}/bin:/usr/bin:/bin";
+      };
+      StartCalendarInterval = [ { Hour = 2; Minute = 0; } ];
+      ProcessType = "Background";
+      StandardOutPath = "${config.xdg.dataHome}/tweethoarder/sync-stdout.log";
+      StandardErrorPath = "${config.xdg.dataHome}/tweethoarder/sync-stderr.log";
     };
   };
 
