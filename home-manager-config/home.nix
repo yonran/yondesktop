@@ -57,14 +57,14 @@ let
   # Upstream: https://github.com/maxghenis/openmessage
   openmessage = pkgs.buildGoModule {
     pname = "openmessage";
-    version = "0-unstable-2026-07-14";
+    version = "0-unstable-2026-09-04";
     src = pkgs.fetchFromGitHub {
-      owner = "yonran";
+      owner = "MaxGhenis";
       repo = "openmessage";
-      rev = "a45e44b625d0b5654032077437205a2dadca1aaf";
-      hash = "sha256-j8R0GKQICAXwOJji5Tq0WRfAbXhw+r2gd+KAqhnTnic=";
+      rev = "c7d7445474ec75662659377da984cb862c62fca0";
+      hash = "sha256-8jgCzgUxnhE2FtdqUEauor+gaT8cH7FlRuZmLA+z0uw=";
     };
-    vendorHash = "sha256-vWHkfE7GoP4Q2W0MnamFyLf6d/B/QvGBmxBlnqBCWQk=";
+    vendorHash = "sha256-6EJWjDcg41vevWCJRJ5gip9BedsdVF6TX+CmX6dTv0I=";
     # main.go at repo root. CGO is on (default) for the Security-framework
     # keychain read in secret_darwin.go; the Apple SDK in stdenv resolves
     # -framework Security with no extra buildInputs. sqlite stays pure-Go (modernc).
@@ -367,6 +367,15 @@ in {
         OPENMESSAGES_HOST = "127.0.0.1";
         OPENMESSAGES_PORT = "7007";
         OPENMESSAGES_DATA_DIR = "${config.xdg.dataHome}/openmessage";
+        # Debug level so the next receive stall is diagnosable. At the default
+        # InfoLevel the two things that matter are both invisible: clean
+        # long-poll reopens + "Re-asserted active session" (libgm logs both at
+        # Debug, so an INFO log shows only reopens that ended in a TCP error —
+        # this produced a false "no reopen in 17h" reading on 2026-08-02), and
+        # "Ignoring duplicate update", the path by which an already-acked
+        # inbound event is silently discarded. Revert to unset once the next
+        # stall has been captured; stderr.log grows much faster at this level.
+        OPENMESSAGES_LOG_LEVEL = "debug";
         # Investigated dead end (does NOT restore phone notifications; see the
         # package-definition comment and docs/notification-suppression-
         # investigation.md). Left OFF. Setting "1" makes the session passive
