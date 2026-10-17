@@ -72,6 +72,17 @@ let
     doCheck = false;
     meta.mainProgram = "openmessage";
   };
+
+  # TweetHoarder + archive helper scripts, pinned to yonran's fork.
+  tweethoarder = pkgs.callPackage ../packages/tweethoarder.nix {
+    version = "0-unstable-2026-10-14";
+    src = pkgs.fetchFromGitHub {
+      owner = "yonran";
+      repo = "tweethoarder";
+      rev = "476377c3a8fca251d9432a68d9d95b1e77f3a446";
+      hash = "sha256-e7PNzYvCOBT6x1ZPIDH2D7rRc6SmdtVbXpGC1Ktgaaw=";
+    };
+  };
 in {
   # Home Manager needs a bit of information about you and the
   # paths it should manage.
@@ -130,6 +141,8 @@ in {
   ] ++ lib.optionals (!isWork) [
     # `openmessage` CLI (pair / read / thread / send) alongside the LaunchAgent.
     openmessage
+    # `tweethoarder` + `tweethoarder-*` archive scripts alongside the LaunchAgent.
+    tweethoarder
   ];
 
   nixpkgs.config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) [
@@ -468,21 +481,44 @@ in {
     };
   };
 
-  # Nightly incremental Twitter/X archive sync (TweetHoarder + custom scripts in
-  # ~/repos/tweethoarder): likes/bookmarks/tweets → thread context → X Article
-  # bodies → media → offline viewer (~/twitter-archive). Auth is cookies read
-  # from Chrome, so it must run on this laptop (not a cloud routine).
-  # DB: ~/.local/share/tweethoarder/tweethoarder.db (log dir already exists).
-  # The script ends by snapshotting the DB into ~/twitter-archive, which
-  # nas-backup (02:30) copies to the NAS.
+  # Nightly incremental Twitter/X archive sync: likes/bookmarks/tweets → thread
+  # context → X Article bodies → media → offline viewer (~/twitter-archive).
+  # Auth: the X session cookies in their own Keychain items (service
+  # "tweethoarder"; config.toml has cookie_sources = ["keychain"]), read
+  # without a prompt. When the sync fails with 401/403, run
+  # `tweethoarder save-cookies --from chrome` at the computer (click Allow).
+  # DB: ~/.local/share/tweethoarder/tweethoarder.db. Ends by snapshotting the DB
+  # into ~/twitter-archive, which nas-backup (02:30) copies to the NAS.
+  # Steps keep going on failure (e.g. a TweetDetail rate-limit stall shouldn't
+  # block the media download / viewer rebuild); exit status = any failure.
+  xdg.dataFile."tweethoarder/.keep" = lib.mkIf (!isWork) { text = ""; };
   launchd.agents.tweethoarder-sync = lib.mkIf (!isWork) {
     enable = true;
     config = {
-      ProgramArguments = [ "${config.home.homeDirectory}/repos/tweethoarder/nightly_sync.sh" ];
-      EnvironmentVariables = {
-        UV = "${pkgs.uv}/bin/uv";
-        PATH = "${pkgs.uv}/bin:/usr/bin:/bin";
-      };
+      ProgramArguments = [
+        "${pkgs.writeShellScript "tweethoarder-sync" ''
+          set -uo pipefail
+          rc=0
+          step() {
+            echo "== $* ($(date))"
+            "$@" || { echo "!! failed ($?): $*"; rc=1; }
+          }
+          bin=${tweethoarder}/bin
+          step $bin/tweethoarder sync --likes --bookmarks --tweets --reposts --replies
+          step $bin/tweethoarder-fetch-conversations has_parent tweet reply bookmark
+          step $bin/tweethoarder-fetch-articles like bookmark
+          step $bin/tweethoarder-download-media
+          step $bin/tweethoarder-build-archive
+          # Consistent DB snapshot (tmp + mv = atomic) so nas-backup never
+          # copies a half-written live DB.
+          db="${config.xdg.dataHome}/tweethoarder/tweethoarder.db"
+          snap="$HOME/twitter-archive/tweethoarder.db"
+          step ${pkgs.sqlite}/bin/sqlite3 "$db" ".backup '$snap.tmp'"
+          step mv -f "$snap.tmp" "$snap"
+          echo "== done rc=$rc ($(date))"
+          exit $rc
+        ''}"
+      ];
       StartCalendarInterval = [ { Hour = 2; Minute = 0; } ];
       ProcessType = "Background";
       StandardOutPath = "${config.xdg.dataHome}/tweethoarder/sync-stdout.log";
