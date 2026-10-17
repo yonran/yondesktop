@@ -490,7 +490,8 @@ in {
   # DB: ~/.local/share/tweethoarder/tweethoarder.db. Ends by snapshotting the DB
   # into ~/twitter-archive, which nas-backup (02:30) copies to the NAS.
   # Steps keep going on failure (e.g. a TweetDetail rate-limit stall shouldn't
-  # block the media download / viewer rebuild); exit status = any failure.
+  # block the media download / viewer rebuild); any failure exits 1 and posts
+  # a macOS notification naming the failed steps and the run's log file.
   xdg.dataFile."tweethoarder/.keep" = lib.mkIf (!isWork) { text = ""; };
   launchd.agents.tweethoarder-sync = lib.mkIf (!isWork) {
     enable = true;
@@ -498,25 +499,41 @@ in {
       ProgramArguments = [
         "${pkgs.writeShellScript "tweethoarder-sync" ''
           set -uo pipefail
-          rc=0
+          # One log per run (kept 90 days) besides launchd's sync-*.log; /today
+          # reviews these weekly.
+          logdir="${config.xdg.dataHome}/tweethoarder/runs"
+          mkdir -p "$logdir"
+          log="$logdir/$(date +%Y-%m-%dT%H%M%S).log"
+          exec > >(tee -a "$log") 2>&1
+          find "$logdir" -name '*.log' -mtime +90 -delete
+          failed=""
           step() {
-            echo "== $* ($(date))"
-            "$@" || { echo "!! failed ($?): $*"; rc=1; }
+            name=$1; shift
+            echo "== $name: $* ($(date))"
+            "$@" || { echo "!! failed ($?): $name"; failed="$failed $name"; }
           }
           bin=${tweethoarder}/bin
-          step $bin/tweethoarder sync --likes --bookmarks --tweets --reposts --replies
-          step $bin/tweethoarder-fetch-conversations has_parent tweet reply bookmark
-          step $bin/tweethoarder-fetch-articles like bookmark
-          step $bin/tweethoarder-download-media
-          step $bin/tweethoarder-build-archive
+          step sync $bin/tweethoarder sync --likes --bookmarks --tweets --reposts --replies
+          step conversations $bin/tweethoarder-fetch-conversations has_parent tweet reply bookmark
+          step articles $bin/tweethoarder-fetch-articles like bookmark
+          step media $bin/tweethoarder-download-media
+          step viewer $bin/tweethoarder-build-archive
           # Consistent DB snapshot (tmp + mv = atomic) so nas-backup never
           # copies a half-written live DB.
           db="${config.xdg.dataHome}/tweethoarder/tweethoarder.db"
           snap="$HOME/twitter-archive/tweethoarder.db"
-          step ${pkgs.sqlite}/bin/sqlite3 "$db" ".backup '$snap.tmp'"
-          step mv -f "$snap.tmp" "$snap"
-          echo "== done rc=$rc ($(date))"
-          exit $rc
+          step snapshot ${pkgs.sqlite}/bin/sqlite3 "$db" ".backup '$snap.tmp'"
+          step snapshot-mv mv -f "$snap.tmp" "$snap"
+          if [ -n "$failed" ]; then
+            echo "== done FAILED:$failed ($(date))"
+            /usr/bin/osascript \
+              -e 'on run argv' \
+              -e 'display notification (item 1 of argv) with title "tweethoarder-sync failed"' \
+              -e 'end run' \
+              "Failed:$failed. Log: $log"
+            exit 1
+          fi
+          echo "== done ok ($(date))"
         ''}"
       ];
       StartCalendarInterval = [ { Hour = 2; Minute = 0; } ];
