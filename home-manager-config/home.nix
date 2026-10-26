@@ -57,14 +57,14 @@ let
   # Upstream: https://github.com/maxghenis/openmessage
   openmessage = pkgs.buildGoModule {
     pname = "openmessage";
-    version = "0-unstable-2026-09-04";
+    version = "0-unstable-2026-10-24";
     src = pkgs.fetchFromGitHub {
       owner = "MaxGhenis";
       repo = "openmessage";
-      rev = "c7d7445474ec75662659377da984cb862c62fca0";
-      hash = "sha256-8jgCzgUxnhE2FtdqUEauor+gaT8cH7FlRuZmLA+z0uw=";
+      rev = "a455f6328784894d0e9c9b060e6e7f5ac1a0fa62";
+      hash = "sha256-/2yUPwoBL4gIveqCQWqsXHpMOQMmPtvdpD9yrDMYd2M=";
     };
-    vendorHash = "sha256-6EJWjDcg41vevWCJRJ5gip9BedsdVF6TX+CmX6dTv0I=";
+    vendorHash = "sha256-ZsnPPaviJhG3Ud49IOGCVzlxdX+SOp6k/BptipS18us=";
     # main.go at repo root. CGO is on (default) for the Security-framework
     # keychain read in secret_darwin.go; the Apple SDK in stdenv resolves
     # -framework Security with no extra buildInputs. sqlite stays pure-Go (modernc).
