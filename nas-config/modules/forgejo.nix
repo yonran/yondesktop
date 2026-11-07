@@ -298,6 +298,16 @@
       Type = "oneshot";
       User = "forgejo";
       Group = "forgejo";
+      # /firstpool/family is owned by yonran, so the forgejo user can't create its
+      # own directory there; "+" runs this step as root. Not a tmpfiles rule: at boot
+      # the encrypted dataset is still locked, so that would create the directory
+      # under the bare mountpoint. The mountpoint check also keeps a dump from
+      # landing there if RequiresMountsFor has no mount unit to wait on.
+      ExecStartPre = "+${pkgs.writeShellScript "forgejo-dump-prepare" ''
+        set -eu
+        ${pkgs.util-linux}/bin/mountpoint -q /firstpool/family
+        ${pkgs.coreutils}/bin/install -d -o forgejo -g forgejo -m 0750 /firstpool/family/forgejo-backup
+      ''}";
       # forgejo dump unpacks into a temp dir first; keep that off the nearly
       # full root SSD and out of /tmp's tmpfs (the zip is ~70MB but grows
       # with the repos).
