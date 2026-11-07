@@ -279,9 +279,11 @@ in
       # Add "--execute --stop-server" to the end of this line to arm (apply
       # guarded repaths + advance resolved index entries). The external
       # "Google Photos" library id is pinned here.
+      # Absolute path: systemd resolves a bare ExecStart name with its own fixed
+      # search path, ignoring the unit's PATH below (status=203/EXEC otherwise).
       ExecStart =
-        "immich-detect-moves --library-id 99c590c3-7cce-439a-92a8-8eda92a53dc4";
-      # immich-detect-moves is on PATH via systemPackages above.
+        "/run/current-system/sw/bin/immich-detect-moves --library-id 99c590c3-7cce-439a-92a8-8eda92a53dc4";
+      # For the tools the script itself runs (zfs, podman, ...).
       Environment = "PATH=/run/current-system/sw/bin";
     };
   };
