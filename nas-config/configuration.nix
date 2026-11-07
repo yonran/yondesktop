@@ -76,19 +76,92 @@ let
       done
     }
 
+    # Device paths of every imported pool's data disks, from ZFS's own config. Cache
+    # devices are excluded because the cache is the internal NVMe, which outlives the
+    # dock. `was /dev/...` on an UNAVAIL member is matched too. zpool status only reads
+    # kernel state, so this does not wake sleeping disks.
+    pool_member_paths() {
+      local p
+      timeout 25 ${config.boot.zfs.package}/bin/zpool list -H -o name | while read -r p; do
+        timeout 25 ${config.boot.zfs.package}/bin/zpool status -P "$p" \
+          | sed '/^[[:space:]]*cache[[:space:]]*$/,$d' \
+          | grep -oE '/dev/[^[:space:]]+'
+      done
+    }
+    MEMBERS=()
+    load_members() { mapfile -t MEMBERS < <(pool_member_paths); }
+    members_present() {
+      local m n=0
+      for m in "''${MEMBERS[@]}"; do
+        [ -b "$m" ] && n=$((n + 1))
+      done
+      echo "$n"
+    }
+    # A pool with no I/O stays ONLINE with its disks gone, and the link and suspended
+    # checks both pass (observed 2026-11-06: 11:43-15:55 and 19:54-00:00 with no disks,
+    # ending only when the next write suspended the pool). Require ALL members gone so
+    # that one dead disk cannot trigger a bus reset that takes down the healthy ones.
+    # Members come from imported pools, so a reboot with the enclosure off cannot loop:
+    # no pool gets imported, so nothing is expected.
+    all_members_gone() {
+      load_members
+      [ "''${#MEMBERS[@]}" -gt 0 ] && [ "$(members_present)" -eq 0 ]
+    }
+
     if ! link_wedged && [ -z "$(suspended_pools)" ]; then
-      exit 0
+      all_members_gone || exit 0
+      # Don't reset the bus over a brief USB re-enumeration.
+      sleep 20
+      all_members_gone || exit 0
+      log "all ''${#MEMBERS[@]} pool member disks are gone, though the link is up and no pool is suspended"
     fi
     log "Thunderbolt USB stack wedged (suspended pools: $(suspended_pools | tr '\n' ' ')); attempting remove+rescan recovery"
+    load_members
 
     # Re-train the dead PCIe link: drop the whole TB switch subtree, then rescan.
-    if [ -e "/sys/bus/pci/devices/$TB_UPSTREAM/remove" ]; then
-      log "removing $TB_UPSTREAM"
-      printf '1\n' > "/sys/bus/pci/devices/$TB_UPSTREAM/remove" || true
+    reset_bus() {
+      if [ -e "/sys/bus/pci/devices/$TB_UPSTREAM/remove" ]; then
+        log "removing $TB_UPSTREAM"
+        printf '1\n' > "/sys/bus/pci/devices/$TB_UPSTREAM/remove" || true
+      fi
+      sleep 2
+      printf '1\n' > /sys/bus/pci/rescan
+      log "PCI rescan triggered for Thunderbolt hierarchy"
+    }
+    # Disks attach up to ~22s after the rescan (observed 2026-06-12 and 2026-11-07).
+    wait_for_members() {
+      local i
+      for i in $(seq 1 15); do
+        [ "$(members_present)" -eq "''${#MEMBERS[@]}" ] && return 0
+        sleep 3
+      done
+      return 1
+    }
+
+    # A rescan can bring the link back while the dock's USB controllers fail to probe
+    # (`probe with driver xhci_hcd failed with error -16`), so no disks ever return
+    # (observed 2026-11-06 at 11:43, 11:57 and 19:54). A later reset of the healthy link
+    # did bring them back (15:55 and 00:00), so reset again if NO disks return. If only
+    # some are back, don't reset: that would pull the ones that made it.
+    reset_ok=""
+    for round in 1 2 3; do
+      reset_bus
+      if wait_for_members; then
+        reset_ok=1
+        break
+      fi
+      present="$(members_present)"
+      log "after reset $round of 3: $present of ''${#MEMBERS[@]} pool member disks are back"
+      if [ "$present" -gt 0 ]; then
+        reset_ok=1
+        break
+      fi
+    done
+    if [ -z "$reset_ok" ]; then
+      log "recovery failed: no pool member disks after 3 resets; rebooting"
+      ${pkgs.systemd}/bin/systemctl reboot
+      exit 0
     fi
-    sleep 2
-    printf '1\n' > /sys/bus/pci/rescan
-    log "PCI rescan triggered for Thunderbolt hierarchy"
 
     # Wait for the re-enumerated DAS to fully re-attach as block devices and for its
     # /dev/disk/by-id symlinks to reappear, THEN tell ZFS to retry I/O. The SCSI/UAS
@@ -111,13 +184,69 @@ let
       [ "''${#SUSPENDED[@]}" -eq 0 ] && break
       for p in "''${SUSPENDED[@]}"; do
         log "clearing suspended pool $p (attempt $attempt)"
+        # backuppool kept failing to clear 34s after its disk returned (2026-11-07),
+        # ending in a reboot. Before giving up, also try reopening its devices. -n keeps
+        # a running scrub from restarting.
+        if [ "$attempt" -gt 3 ]; then
+          timeout 25 ${config.boot.zfs.package}/bin/zpool reopen -n "$p" || true
+        fi
         timeout 25 ${config.boot.zfs.package}/bin/zpool clear "$p" || true
       done
       sleep 5
     done
 
+    # A pool that was not suspended during the reset never gets cleared, so it can keep
+    # stale device handles until its next I/O fails (suspected cause of the 2026-11-06
+    # 16:22 backuppool error, 27 minutes after the 15:55 reset). Reopen all pools.
+    if [ -z "$(suspended_pools)" ]; then
+      timeout 25 ${config.boot.zfs.package}/bin/zpool list -H -o name | while read -r p; do
+        timeout 25 ${config.boot.zfs.package}/bin/zpool reopen -n "$p" \
+          || log "zpool reopen failed for $p"
+      done
+    fi
+
+    # A pool can resume on one mirror side before the other disk has re-attached.
+    # ZFS then marks the late disk UNAVAIL and never retries, leaving the mirror
+    # degraded indefinitely (observed 2026-11-06: last `zpool clear` at rescan +15s,
+    # second disk attached at +22s, pool stayed DEGRADED until a manual `zpool
+    # online`). So keep onlining missing leaf vdevs, by guid because by-id paths
+    # are ambiguous during re-enumeration. Parent mirrors report DEGRADED, not these
+    # states, so only leaves match.
+    missing_members() {
+      local p guid state rest
+      timeout 25 ${config.boot.zfs.package}/bin/zpool list -H -o name | while read -r p; do
+        timeout 25 ${config.boot.zfs.package}/bin/zpool status -g "$p" | while read -r guid state rest; do
+          [[ "$guid" =~ ^[0-9]+$ ]] || continue
+          case "$state" in
+            UNAVAIL|REMOVED|FAULTED) printf '%s %s\n' "$p" "$guid" ;;
+          esac
+        done
+      done
+    }
+    for attempt in $(seq 1 12); do
+      [ -n "$(suspended_pools)" ] && break
+      mapfile -t MISSING < <(missing_members)
+      [ "''${#MISSING[@]}" -eq 0 ] && break
+      for m in "''${MISSING[@]}"; do
+        read -r p guid <<< "$m"
+        log "onlining pool $p member $guid (attempt $attempt)"
+        timeout 25 ${config.boot.zfs.package}/bin/zpool online "$p" "$guid" || true
+      done
+      sleep 5
+    done
+
     if ! link_wedged && [ -z "$(suspended_pools)" ]; then
-      log "recovery succeeded: PCIe link back and pools resumed"
+      # A still-missing disk is not worth a reboot: the pool is serving I/O, and the
+      # ZfsPoolNotOnline alert stays firing until someone looks.
+      # ZFS state alone isn't proof: it said ONLINE with no disks attached. Check the
+      # devices too.
+      still_missing="$(missing_members | tr '\n' ' ')"
+      present="$(members_present)"
+      if [ -n "$still_missing" ] || [ "$present" -ne "''${#MEMBERS[@]}" ]; then
+        log "recovery incomplete: $present of ''${#MEMBERS[@]} member disks present; ZFS reports missing: ''${still_missing:-none}"
+      else
+        log "recovery succeeded: PCIe link back, pools resumed, all ''${#MEMBERS[@]} member disks present"
+      fi
       exit 0
     fi
 
@@ -1426,8 +1555,9 @@ in
 
   # Auto-heal the recurring Thunderbolt xHCI wedge ("xhci_hcd ... assume dead" -> DAS drops -> ZFS
   # pool suspends). The timer (below) runs the recovery script every minute; it detects the wedge by
-  # reading the TB switch's downstream PCIe config space (ffff = link down) and recovers by
-  # remove+rescan of 0000:04:00.0 followed by `zpool clear`, only rebooting if that fails. See the
+  # reading the TB switch's downstream PCIe config space (ffff = link down), a suspended pool, or
+  # all pool member disks being gone, and recovers by remove+rescan of 0000:04:00.0 (retried if no
+  # disks return) followed by `zpool clear`, only rebooting if that fails. See the
   # script header for the full rationale. (Earlier versions keyed off the USB NIC disappearing and
   # always rebooted; the NIC trigger went moot once the RTL8153 was deauthorized.)
   systemd.services.reset-thunderbolt-xhci = {
@@ -1436,13 +1566,14 @@ in
     # `zpool clear` stuck in uninterruptible D state when a pool is suspended mid
     # `zfs send|recv` -- observed 2026-06-13 hanging this oneshot for 40h, which also
     # blocked the timer from ever re-running), TimeoutStartSec fails the unit and
-    # OnFailure reboots. 200s comfortably exceeds a healthy recovery (udevadm settle
-    # <=30s + ~12x5s clear retries), so it only fires on a real hang.
+    # OnFailure reboots. 480s comfortably exceeds a healthy recovery (3 resets at up to
+    # ~77s each + udevadm settle <=30s + ~12x5s clear retries + ~12x5s online retries),
+    # so it only fires on a real hang.
     onFailure = [ "reboot.target" ];
     serviceConfig = {
       Type = "oneshot";
       ExecStart = resetThunderboltXhci;
-      TimeoutStartSec = 200;
+      TimeoutStartSec = 480;
     };
   };
 
