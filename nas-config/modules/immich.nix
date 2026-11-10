@@ -134,20 +134,18 @@ in
           "--health-interval=30s"
           "--health-timeout=20s"
           "--health-retries=5"
-          # Startup healthcheck instead of --health-start-period. Podman fires
-          # the first regular healthcheck immediately at container start, and
-          # `podman healthcheck run` exits non-zero when it fails -- even
-          # inside the start period, where the *recorded status* is correctly
-          # "starting". That left a failed transient systemd unit behind on
-          # every single start (measured: 28/day once idle teardown was on,
-          # both containers, every wake) and made any nixos-rebuild that
-          # observed one exit 4. A startup healthcheck is run on its own timer
-          # and its failures are expected, so they don't fail a unit; the
-          # regular healthcheck only begins once it passes. Verified with a
-          # control container: 5 failing runs in 35s without this, 0 with it.
-          "--health-startup-cmd=python3 healthcheck.py"
+          # Startup healthcheck that waits for readiness, not --health-start-period
+          # or a plain retried check. `podman healthcheck run` exits non-zero for
+          # every failed run, whether regular or startup, and even inside the start
+          # period. Each failure leaves a failed transient systemd unit (3+ per
+          # wake) and makes any nixos-rebuild that sees one report failure. Looping
+          # inside one run means it only exits non-zero on a real timeout. Observed
+          # 2026-11-07 on podman 5.8.9: a plain startup check still failed 4-5 times
+          # per start.
+          "--health-startup-cmd=until python3 healthcheck.py; do sleep 3; done"
           "--health-startup-interval=10s"
-          "--health-startup-retries=30"
+          "--health-startup-timeout=300s"
+          "--health-startup-retries=1"
           "--health-startup-success=1"
           # Kill the container if the healthcheck fails (e.g. the gunicorn worker
           # wedges during fork at a busy boot) so systemd's Restart=on-failure
@@ -191,11 +189,12 @@ in
           "--health-interval=30s"
           "--health-timeout=20s"
           "--health-retries=5"
-          # See the machine-learning container for why this is a startup
-          # healthcheck rather than --health-start-period.
-          "--health-startup-cmd=immich-healthcheck"
+          # See the machine-learning container for why the startup healthcheck
+          # loops until ready.
+          "--health-startup-cmd=until immich-healthcheck; do sleep 3; done"
           "--health-startup-interval=5s"
-          "--health-startup-retries=60"
+          "--health-startup-timeout=300s"
+          "--health-startup-retries=1"
           "--health-startup-success=1"
           "--health-on-failure=kill"
         ];
