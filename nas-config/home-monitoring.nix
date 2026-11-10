@@ -7,10 +7,10 @@ let
     src = pkgs.fetchFromGitHub {
       owner = "yonran";
       repo = "smartctl_exporter";
-      rev = "0c1f17adc47b9b73c017def8461adf12b5d54125";
-      sha256 = "kpaWbtZNZ8Dr0JJ/G7o5OHrXz6zwxkk0DkKco9NeMHE="; # lib.fakeHash;
+      rev = "f2c4ac6fe52acf1e9060d757fcf5db512e90826d";
+      hash = "sha256-LBO5oO3nFG3GwAXnT8kG57rQsuo6V/KLJp6qNS0bqng=";
     };
-    vendorHash = "sha256-BvOvZNwhij/hYOfbi3dUNKwS77Mumkk8e/aD0bOmeis=";
+    vendorHash = "sha256-hZmJiJ+iEcwvFSDnzFjzgMgSz04GqJTTpELC0N6bizE=";
   });
 in
 {
