@@ -22,6 +22,7 @@ PSQL=(sudo podman exec -i immich-database psql -U postgres -d immich -tAqX)
 # depend on album_user.userId/role, NOT album.ownerId.
 DEPS=(
   "album:id"
+  "album:description"
   "asset:id"
   "asset:ownerId"
   "asset:originalFileName"
