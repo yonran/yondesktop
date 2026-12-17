@@ -2,8 +2,7 @@
 -- description contains the word #exclusive-archive. Edit that in the Immich UI, with
 -- ./exclusive-albums.py, or with PATCH /api/albums/<id> {"description": "..."}.
 -- Adding the marker to an album (yon_exclusive_archive_on_mark below) archives the
--- album owner's assets already in it and removes them from the owner's other
--- NON-exclusive albums; an asset also in another exclusive album stays there.
+-- album owner's assets already in it and removes them from every other album.
 -- Removing the marker changes nothing for assets already in the album.
 -- First install: run yon_exclusive_archiving_albums_seed.sql BEFORE this file.
 --
@@ -65,10 +64,7 @@ EXECUTE FUNCTION yon_exclusive_archiving_albums();
 
 -- When an album's description gains #exclusive-archive, apply the rule to what is
 -- already in it: archive each asset the album owner owns, and remove it from every
--- other album that is not itself exclusive. An asset that is also in another
--- exclusive album keeps both: picking one would silently undo an earlier choice.
--- (Adding an asset to an exclusive album later still removes it from ALL other
--- albums, as above.)
+-- other album, including other exclusive ones (same rule as adding an asset).
 CREATE OR REPLACE FUNCTION yon_exclusive_archive_on_mark()
 RETURNS TRIGGER AS $$
 DECLARE
@@ -83,14 +79,12 @@ BEGIN
     END IF;
 
     DELETE FROM "album_asset" AS other
-    USING "album_asset" AS mine, "asset" AS a, "album" AS other_album
+    USING "album_asset" AS mine, "asset" AS a
     WHERE mine."albumId" = NEW."id"
       AND a."id" = mine."assetId"
       AND a."ownerId" = album_owner_id
       AND other."assetId" = mine."assetId"
-      AND other."albumId" <> NEW."id"
-      AND other_album."id" = other."albumId"
-      AND COALESCE(other_album."description", '') !~ '(^|\s)#exclusive-archive(\s|$)';
+      AND other."albumId" <> NEW."id";
 
     UPDATE "asset" AS a
     SET "visibility" = 'archive'

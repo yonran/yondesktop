@@ -11,5 +11,5 @@ list | add <album> | remove <album>`. Anyone with Editor access to an album can 
 description, so they can change this too.
 
 Adding the marker also applies the rule to the photos already in the album: the owner's
-photos are archived and removed from other albums, except other exclusive albums (a photo
-in two exclusive albums stays in both). Removing the marker changes nothing.
+photos are archived and removed from every other album, including other exclusive ones.
+Removing the marker changes nothing.
