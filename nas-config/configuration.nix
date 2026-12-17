@@ -941,7 +941,7 @@ in
     email = "yonathan@gmail.com"; # ACME contact
     # Build Caddy with plugins
     # NOTE: the hash below is a vendor hash over the exact plugin versions and the
-    # nixpkgs `caddy.withPlugins` template (currently caddy 2.11.4 on NixOS 26.05),
+    # nixpkgs `caddy.withPlugins` template (currently caddy 2.11.7 on NixOS 26.05),
     # so it must be regenerated whenever the plugin versions OR NixOS/nixpkgs change.
     # To regenerate:
     #   1. Set hash to "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
@@ -957,7 +957,7 @@ in
         # /config/ API). See https://github.com/greenpau/caddy-security/pull/484
         "github.com/greenpau/caddy-security@v1.1.62"
       ];
-      hash = "sha256-0QHkLBY103JgZ4BxcITWvqprTi707fMsNWdsyH8nbUs=";
+      hash = "sha256-11eBE4OCVwFgKfTheGiG4ZxCO9rLQPeLaW1G/psy/e4=";
     };
     # Global Caddyfile (must be first). Use globalConfig to emit it at top.
     globalConfig = ''
