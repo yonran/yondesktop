@@ -21,13 +21,19 @@ let
   # grant is scoped to this binary rather than the general-purpose `security`
   # tool. That keychain access is why this is a LaunchAgent, not a LaunchDaemon.
   #
-  # Built from a personal fork (yonran/openmessage branch fix/google-cookie-selfheal;
-  # gmessages fork branch feat/web-device-type-notif-fix) carrying these live
-  # fixes over upstream 54c8a44: (1) route long-poll/ping 401s through the
-  # auth-expired path so the watchdog self-heals a rotated cookie instead of
-  # looping reconnect→401 (no more manual restarts); (2) the in-process keychain
-  # read above; (3) persist the session on cookie rotation (CookiesUpdated) so
-  # the daemon can own a dedicated Chrome profile's cookie chain (see
+  # Built from a personal fork: yonran/openmessage branch
+  # rebase/google-receive-2026-12 (upstream MaxGhenis 3ee8c02 + the patches
+  # below), against yonran/gmessages rebase/receive-reliability-2026-12
+  # (MaxGhenis/gmessages v0.2611-openmessage e9eecc3 = mautrix v26.11, which
+  # includes mautrix#166's nested-ID fallback for the empty conversation/message
+  # IDs Google started sending ~2026-11-23, + the patches below). Upstream now does its
+  # own 401 self-heal, cookie persistence and in-process keychain read; the
+  # fork adds (4)-(6). Upstream alone stalled receive on 2026-10-12 (12 days
+  # until a restart) and on 2026-10-28 delivered only on reconnects (2-13 min
+  # late) until a send re-asserted the session. History: (1) route 401s
+  # through the auth-expired path; (2) the in-process keychain read above;
+  # (3) persist the session on cookie rotation (CookiesUpdated) so the daemon
+  # can own a dedicated Chrome profile's cookie chain (see
   # OPENMESSAGE_CHROME_PROFILE below) instead of fighting the live profile over
   # rotations; (4) an idle read-deadline on the ReceiveMessages long-poll: the
   # stream can go silently deaf (no data, no heartbeat, no error — half-open
@@ -47,9 +53,9 @@ let
   # era user report; false revokes stream fan-out — run K); a real
   # backgrounded tab sends neither and gets BOTH stream delivery and a ringing
   # phone (runs J+L). Liveness falls to the idle read-deadline. Retired
-  # accordingly: OPENMESSAGE_INACTIVE and OPENMESSAGE_RECONCILE_SECS (the
-  # periodic pull; both code paths remain, env-disabled, as the documented
-  # fallback). Root-caused/validated in openmessage
+  # accordingly: OPENMESSAGE_INACTIVE (code path remains, env-disabled) and
+  # OPENMESSAGE_RECONCILE_SECS (dropped in the rebase: upstream now reconciles
+  # on every listen recovery). Root-caused/validated in openmessage
   # docs/receive-reliability-labnotebook.md; web-client protocol in gmessages
   # docs/CAPTURED_FINDINGS.md. Dead ends left in the fork but OFF:
   # OPENMESSAGE_PASSIVE (skip presence) and UseModernReceive (PullMessages is a
@@ -57,14 +63,14 @@ let
   # Upstream: https://github.com/maxghenis/openmessage
   openmessage = pkgs.buildGoModule {
     pname = "openmessage";
-    version = "0-unstable-2026-10-24";
+    version = "0-unstable-2026-12-07";
     src = pkgs.fetchFromGitHub {
-      owner = "MaxGhenis";
+      owner = "yonran";
       repo = "openmessage";
-      rev = "a455f6328784894d0e9c9b060e6e7f5ac1a0fa62";
-      hash = "sha256-/2yUPwoBL4gIveqCQWqsXHpMOQMmPtvdpD9yrDMYd2M=";
+      rev = "9e57910dbe76db7b1b0602ebc377d03033f0919d";
+      hash = "sha256-M1xd1+r2N7z6mZZq/6GduJ8xF02C8jPnNCvJ2Jw36gM=";
     };
-    vendorHash = "sha256-ZsnPPaviJhG3Ud49IOGCVzlxdX+SOp6k/BptipS18us=";
+    vendorHash = "sha256-lc47XEajNg0ADDEYuKF62YKMU6SkXU3wIdU6JTd6gGg=";
     # main.go at repo root. CGO is on (default) for the Security-framework
     # keychain read in secret_darwin.go; the Apple SDK in stdenv resolves
     # -framework Security with no extra buildInputs. sqlite stays pure-Go (modernc).
