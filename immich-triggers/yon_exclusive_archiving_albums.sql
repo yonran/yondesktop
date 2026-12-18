@@ -70,6 +70,14 @@ RETURNS TRIGGER AS $$
 DECLARE
     album_owner_id UUID;
 BEGIN
+    -- Only when the marker is newly added. This check lives here, not in a trigger
+    -- WHEN clause: Immich's startup schema-drift check deparses trigger WHEN clauses
+    -- and fails with "bogus varno: 2" on OLD/NEW references, so the server won't start.
+    IF COALESCE(NEW."description", '') !~ '(^|\s)#exclusive-archive(\s|$)'
+       OR COALESCE(OLD."description", '') ~ '(^|\s)#exclusive-archive(\s|$)' THEN
+        RETURN NEW;
+    END IF;
+
     SELECT "userId" INTO album_owner_id
     FROM "album_user"
     WHERE "albumId" = NEW."id"
@@ -102,6 +110,4 @@ DROP TRIGGER IF EXISTS yon_exclusive_archive_on_mark ON "album";
 CREATE TRIGGER yon_exclusive_archive_on_mark
 AFTER UPDATE OF "description" ON "album"
 FOR EACH ROW
-WHEN (COALESCE(NEW."description", '') ~ '(^|\s)#exclusive-archive(\s|$)'
-      AND COALESCE(OLD."description", '') !~ '(^|\s)#exclusive-archive(\s|$)')
 EXECUTE FUNCTION yon_exclusive_archive_on_mark();
