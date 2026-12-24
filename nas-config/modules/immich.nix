@@ -408,7 +408,15 @@ in
 
   systemd.sockets.immich-proxy = {
     description = "Immich proxy socket (wakes Immich on connection)";
-    wantedBy = [ "sockets.target" ];
+    # Tied to the encrypted dataset's mount rather than sockets.target. When it
+    # listened from boot, a connection arriving before the pool was unlocked
+    # failed the socket for good ("Unit firstpool-family.mount not found"), and
+    # photos stayed 502 even after unlocking (2026-12-24).
+    # wantedBy is needed as well as bindsTo: the mount unit does not exist until
+    # ZFS mounts the dataset, so the mount has to pull the socket in.
+    wantedBy = [ "firstpool-family.mount" ];
+    bindsTo = [ "firstpool-family.mount" ];
+    after = [ "firstpool-family.mount" ];
     # 2283 is the port the container used to publish, kept so LAN clients and
     # the mobile app work unchanged; the unix socket is for Caddy (see the
     # @photos block in configuration.nix). The container also published 3001
