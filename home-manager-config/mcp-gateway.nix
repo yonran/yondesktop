@@ -20,7 +20,8 @@ let
         cmd = "${pkgs.python3}/bin/python3";
         args = [ "${home}/repos/claude-docs-mcp/claude_docs_mcp.py" ];
       };
-      tools = [ "list_docs" "read" "query" ];
+      # Every tool except the one that writes files on this Mac.
+      except = [ "sync_to_markdown" ];
     };
   } // lib.optionalAttrs cfg.exposeMessages {
     messages = {
@@ -30,7 +31,7 @@ let
         args = [ "serve" "--mcp-stdio" ];
         env.OPENMESSAGES_DATA_DIR = "${config.xdg.dataHome}/openmessage";
       };
-      tools = [ "get_status" "list_conversations" "search_messages" ];
+      except = [ ];
     };
   };
 
@@ -65,11 +66,12 @@ let
       gateways = "mcp/access";
       prefixMode = "always";
       targets = lib.mapAttrsToList (name: s: { inherit name; inherit (s) stdio; }) servers;
-      # Anything not allowed here is hidden and can't be called.
-      policies.mcpAuthorization.rules = lib.concatLists (lib.mapAttrsToList
-        (name: s: map (tool: {
-          allow = ''mcp.tool.target == "${name}" && mcp.tool.name == "${tool}"'';
-        }) s.tools) servers);
+      # Each server's tools are allowed unless listed in its `except`.
+      policies.mcpAuthorization.rules = lib.mapAttrsToList (name: s: {
+        allow = lib.concatStringsSep " && "
+          ([ ''mcp.tool.target == "${name}"'' ]
+            ++ map (tool: ''mcp.tool.name != "${tool}"'') s.except);
+      }) servers;
     };
   });
 
@@ -132,8 +134,9 @@ in {
       type = lib.types.bool;
       default = false;
       description = ''
-        Also expose read-only OpenMessage tools. Texts include login codes, which
-        are not filtered, and text written by anyone who has the phone number.
+        Also expose every OpenMessage tool, including sending texts. Texts
+        include login codes, which are not filtered, and text written by anyone
+        who has the phone number.
       '';
     };
   };
