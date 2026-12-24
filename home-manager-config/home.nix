@@ -90,6 +90,19 @@ let
     };
   };
 in {
+  imports = [ ./mcp-gateway.nix ];
+
+  # Read-only MCP access to Claude Docs for Gemini web. These are identifiers,
+  # not secrets; the tunnel key stays in ~/.cloudflared.
+  local.mcpGateway = lib.mkIf (!isWork) {
+    enable = true;
+    hostname = "mcp.yonathan.org";
+    accessTeam = "cold-smoke-1b97";
+    accessAudience = "4bad6081baca694be37bce6284e01e0af5002410649599ef1df5e821e677175c";
+    email = "yonathan@gmail.com";
+    tunnelId = "5d8c3c7d-2c28-4a5c-8256-e1ad4cadd804";
+  };
+
   # Home Manager needs a bit of information about you and the
   # paths it should manage.
   home.username = username;
