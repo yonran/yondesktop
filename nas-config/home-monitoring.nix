@@ -333,6 +333,28 @@ in
               annotations:
                 summary: "ZFS errors on pool {{ $labels.pool }}"
                 description: "Nonzero read/write/cksum counters on {{ $labels.pool }}. Investigate, then `zpool clear` once the cause is understood."
+            # Persistent data errors (the `errors:` line of zpool status).
+            # Unlike the counters above, these survive the `zpool clear` that
+            # the xHCI watchdog runs after each recovery: in December 2026
+            # firstpool had permanent errors while every counter read 0.
+            - alert: ZfsDataErrors
+              expr: zfs_pool_data_errors > 0
+              for: 5m
+              labels:
+                severity: critical
+              annotations:
+                summary: "ZFS pool {{ $labels.pool }} has permanent data errors"
+                description: "{{ $value }} data errors on {{ $labels.pool }}. List them with `sudo zpool status -v {{ $labels.pool }}`. Do NOT run `zpool scrub -e`: it panicked ZFS 2.4.4 on 2026-12-24."
+            # The watchdog hides USB dropouts by recovering from them, but each
+            # one can interrupt writes. One is tolerable; several mean the
+            # hub/cable needs attention.
+            - alert: ThunderboltUsbResetsFrequent
+              expr: thunderbolt_xhci_resets_24h >= 2
+              labels:
+                severity: warning
+              annotations:
+                summary: "Disk USB link dropped {{ $value }} times in 24h"
+                description: "reset-thunderbolt-xhci recovered the Thunderbolt/USB stack {{ $value }} times in the last 24 hours. Check the USB-C hub and cable. See `journalctl -u reset-thunderbolt-xhci`."
             # Scrub liveness. This is the alert that would have caught
             # backuppool's scrub being canceled on 2026-06-18 and never rerun
             # -- unnoticed for six weeks. Scrubs are monthly; 45d allows for a
@@ -374,7 +396,7 @@ in
         StateDirectory = "node-exporter-textfile";
         StateDirectoryMode = "0755";
       };
-      path = [ config.boot.zfs.package pkgs.coreutils pkgs.gawk pkgs.gnugrep pkgs.gnused ];
+      path = [ config.boot.zfs.package config.systemd.package pkgs.coreutils pkgs.gawk pkgs.gnugrep pkgs.gnused ];
       script = ''
         set -u
         dir=/var/lib/node-exporter-textfile
@@ -389,6 +411,8 @@ in
           echo "# TYPE zfs_pool_write_errors gauge"
           echo "# HELP zfs_pool_checksum_errors Cumulative checksum errors on the pool row of zpool status"
           echo "# TYPE zfs_pool_checksum_errors gauge"
+          echo "# HELP zfs_pool_data_errors Persistent data errors from the errors: line of zpool status"
+          echo "# TYPE zfs_pool_data_errors gauge"
           echo "# HELP zfs_pool_scrub_last_finish_timestamp_seconds Unix time the last scrub finished (0 if never/unknown)"
           echo "# TYPE zfs_pool_scrub_last_finish_timestamp_seconds gauge"
           echo "# HELP zfs_pool_scrub_in_progress Whether a scrub is currently running"
@@ -422,6 +446,15 @@ in
             echo "zfs_pool_write_errors{pool=\"$p\"} ''${2:-0}"
             echo "zfs_pool_checksum_errors{pool=\"$p\"} ''${3:-0}"
 
+            # "No known data errors" -> 0, "6 data errors, use '-v'..." -> 6.
+            # Anything else (e.g. the list is unavailable) counts as 1, so an
+            # unrecognized message alerts instead of passing as healthy.
+            derr=$(echo "$status" | awk '
+              /^errors:/ { if (/No known data errors/) print 0; else if ($2 ~ /^[0-9]+$/) print $2; else print 1; exit }')
+            if [ -n "$derr" ]; then
+              echo "zfs_pool_data_errors{pool=\"$p\"} $derr"
+            fi
+
             scan=$(echo "$status" | grep -E '^[[:space:]]*scan:' || true)
             if echo "$scan" | grep -q 'in progress'; then
               echo "zfs_pool_scrub_in_progress{pool=\"$p\"} 1"
@@ -437,6 +470,14 @@ in
             fi
             echo "zfs_pool_scrub_last_finish_timestamp_seconds{pool=\"$p\"} $ts"
           done
+
+          # Matches the log line in reset-thunderbolt-xhci (configuration.nix).
+          # If the journal can't be read, publish nothing rather than a false 0.
+          if log=$(timeout 20 journalctl -q -o cat -u reset-thunderbolt-xhci --since "-24h" 2>/dev/null); then
+            echo "# HELP thunderbolt_xhci_resets_24h Thunderbolt USB recoveries started in the last 24 hours"
+            echo "# TYPE thunderbolt_xhci_resets_24h gauge"
+            echo "thunderbolt_xhci_resets_24h $(echo "$log" | grep -c 'Thunderbolt USB stack wedged' || true)"
+          fi
 
           echo "# HELP zfs_textfile_last_run_timestamp_seconds Unix time this collector last completed"
           echo "# TYPE zfs_textfile_last_run_timestamp_seconds gauge"
