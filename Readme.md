@@ -1,5 +1,7 @@
 # Nix setup for laptop
 
+New computer: [new-mac.md](./new-mac.md).
+
 ## Nix-shell scripts
 
 These scripts currently depend on `<nixpkgs>`.

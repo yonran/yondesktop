@@ -1,5 +1,7 @@
 # MCP gateway: manual setup
 
+This covers the gateway only; for the whole computer, start with [new-mac.md](../new-mac.md).
+
 `mcp-gateway.nix` installs the programs, their config and the LaunchAgents. The steps below are the
 parts Nix can't do. `$ID` is `tunnelId` in `home.nix`.
 
@@ -26,7 +28,7 @@ Cloudflare and Gemini point at the hostname, not at a computer, so they should n
 4. Install Claude Code and sign in with the claude.ai account that owns the Docs. The proxy reads
    that login from the Keychain and never renews it, so if Docs calls fail with a login error, use
    Claude Code once. If macOS asks about Keychain access, allow it.
-5. Pair OpenMessage with the phone: `openmessage pair`. (Only for `exposeMessages`.)
+5. Set up OpenMessage, only needed for `exposeMessages`: see [new-mac.md](../new-mac.md#3-log-in).
 6. Restart both agents and check:
 
    ```sh

@@ -9,7 +9,9 @@
 { config, pkgs, lib, isWork ? false, ... }:
 
 let
-  username = "yonran";
+  # Flakes can't see who is running them, and getEnv is "" there, so this is
+  # yonran unless you activate with --impure, which uses the current user.
+  username = let user = builtins.getEnv "USER"; in if user == "" then "yonran" else user;
 
   # OpenMessage: local-first Google Messages (SMS/RCS) bridge + MCP server, so
   # Claude can search/read/send texts. Runs as a per-user LaunchAgent (below) so
@@ -436,6 +438,7 @@ in {
         # profile the daemon is the chain's sole owner: libgm applies Set-Cookie
         # rotations and persists them to session.json on CookiesUpdated, so the
         # session survives indefinitely and restarts resume the live chain.
+        # Chrome numbers profiles in creation order: check this on a new Mac.
         OPENMESSAGE_CHROME_PROFILE = "${config.home.homeDirectory}/Library/Application Support/Google/Chrome/Profile 2";
       };
       KeepAlive = true;
