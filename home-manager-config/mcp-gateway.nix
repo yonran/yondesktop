@@ -4,6 +4,8 @@
 #
 # agentgateway's defaults are open (listens on all interfaces, tokens optional),
 # so bindAddress and mode = "strict" below matter.
+#
+# Setup that Nix can't do (keys, logins, Cloudflare, Gemini): mcp-gateway.md.
 { config, pkgs, lib, ... }:
 
 let
@@ -11,6 +13,14 @@ let
   home = config.home.homeDirectory;
   dataDir = "${config.xdg.dataHome}/mcp-gateway";
   agentgateway = pkgs.callPackage ../packages/agentgateway.nix { };
+  # Python standard library only. To update: set rev to a pushed commit, then take
+  # the hash from `nix flake prefetch github:yonran/claude-docs-mcp/REV`.
+  claudeDocsMcp = pkgs.fetchFromGitHub {
+    owner = "yonran";
+    repo = "claude-docs-mcp";
+    rev = "4e0b40c71405de68c5fedf96691ffcf0b8bae24d";
+    hash = "sha256-Ip9rOqqYPtQBQtmWsqGm6auVfLo86yJx7rcVTNqruiw=";
+  };
   issuer = "https://${cfg.accessTeam}.cloudflareaccess.com";
 
   servers = {
@@ -18,7 +28,8 @@ let
       # LaunchAgent, not daemon: this reads Claude Code's login from the Keychain.
       stdio = {
         cmd = "${pkgs.python3}/bin/python3";
-        args = [ "${home}/repos/claude-docs-mcp/claude_docs_mcp.py" ];
+        # The log holds document text; by default it would go beside the script.
+        args = [ "${claudeDocsMcp}/claude_docs_mcp.py" "--log-dir" "${dataDir}/docs-api" ];
       };
       # Every tool except the one that writes files on this Mac.
       except = [ "sync_to_markdown" ];
